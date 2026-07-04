@@ -85,6 +85,33 @@ Rules:
 """
 
 
+# Dialect adaptation (phase 7). Templates are written for SQLite and used untouched for it, so
+# phases 1-6 (and the versioned prompt files) stay byte-identical. For the warehouses the dialect
+# name is swapped in and a few rules appended. The cache key hashes the final prompt, so
+# dialects never share a cached reply.
+_DIALECTS = {
+    "bigquery": (
+        "BigQuery GoogleSQL",
+        "- This is BigQuery GoogleSQL. Reference tables as `project.dataset.table` in backticks.\n"
+        "- Use SAFE_CAST, EXTRACT(part FROM ts), DATE_SUB/DATE_DIFF, and UNNEST() for ARRAY/STRUCT fields.\n"
+        "- Prefer standard SQL functions; there is no SQLite-style `strftime` or `||`-only concat (use CONCAT).\n",
+    ),
+    "snowflake": (
+        "Snowflake SQL",
+        "- This is Snowflake SQL. Reference tables as DATABASE.SCHEMA.TABLE; identifiers are case-insensitive.\n"
+        "- Use DATEADD/DATEDIFF, TO_DATE/TO_TIMESTAMP, ILIKE, QUALIFY, and FLATTEN() for semi-structured fields.\n",
+    ),
+}
+
+
+def _for_dialect(template: str, dialect: str) -> str:
+    """A SQLite prompt template adapted to `dialect`; unknown dialects fall back to SQLite."""
+    if dialect not in _DIALECTS:
+        return template
+    name, rules = _DIALECTS[dialect]
+    return template.replace("SQLite", name) + rules
+
+
 def _get_client():
     global _client
     if _client is None:
@@ -236,9 +263,10 @@ def generate_sql(
     retries: int = 3,
     plan: list[str] | None = None,
     prompt_template: str | None = None,
+    dialect: str = "sqlite",
 ) -> str:
     """prompt_template: optional generator template (same placeholders as PROMPT); default v1."""
-    prompt = (prompt_template or PROMPT).format(
+    prompt = _for_dialect(prompt_template or PROMPT, dialect).format(
         schema=schema_ddl,
         evidence=evidence or "(none)",
         question=question,
@@ -255,9 +283,10 @@ def repair_sql(
     error: str,
     model: str | None = None,
     retries: int = 3,
+    dialect: str = "sqlite",
 ) -> str:
     """Re-generate the SQL given the query that failed and the DB's error message."""
-    prompt = REPAIR_PROMPT.format(
+    prompt = _for_dialect(REPAIR_PROMPT, dialect).format(
         schema=schema_ddl,
         evidence=evidence or "(none)",
         question=question,
