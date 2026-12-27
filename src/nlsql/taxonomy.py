@@ -81,6 +81,8 @@ def tag_failure(row: dict) -> str:
     # Prediction ran but the result set is wrong — locate the biggest structural gap.
     if _DIALECT.search(pred):
         return "dialect_error"
+    if not gold:  # no gold SQL to compare with (over half of Spider2)
+        return "other"
     if schema_link.tables_in_sql(pred) != schema_link.tables_in_sql(gold):
         return "schema_linking"
     if _agg_shape(pred) != _agg_shape(gold):
@@ -172,6 +174,8 @@ def _selfcheck():
         )
         == "wrong_projection"
     )
+    # no gold SQL to compare against -> no structural guess
+    assert tag_failure({"ex": 0, "pred": "SELECT x FROM a", "gold": None, "exec_ok": True}) == "other"
     hist = histogram([{"ex": 1}, {"ex": 1}, {"ex": 0, "pred": "", "error": "e"}])
     assert hist == {"correct": 2, "execution_error": 1}, hist
     print("taxonomy selfcheck ok")

@@ -3,7 +3,7 @@
 Per example: build the dialect schema DDL (wide tables column-pruned) -> plan -> generate
 (BigQuery/Snowflake/SQLite dialect) -> execute (locally for sqlite, via the warehouse adapter
 otherwise) -> repair -> explain -> gate. EX is scored by comparing the result table against
-the released gold-result CSV (spider2_score), not by re-running gold SQL. Writes a run file
+the released gold-result CSVs (spider2_score), not by re-running gold SQL. Writes a run file
 whose rows carry the fields the phase-4 eval suite consumes, and logs `mode: spider2`.
 
     python -m nlsql.run_spider2                  # 50-example held-in split
@@ -37,13 +37,15 @@ def _pipeline(ex: dict, model: str, col_budget: int, max_repairs: int, use_plann
         "platform": platform,
         "difficulty": "unknown",
         "question": ex["question"],
+        "exec_ok": False,  # until a query runs, so rows that never got that far count as failed
     }
     agent.reset_usage()
     tr = _trace.Trace()
     t0 = time.time()
     try:
         evidence = spider2.external_knowledge(ex)
-        row["gold"] = spider2.gold_sql(iid)
+        row["gold"] = spider2.gold_sql(iid)  # None for over half the questions; EX does not need it
+        golds, ignore_order = spider2.gold_results(iid)
 
         with tr.step("retrieve", {"db": db, "platform": platform, "col_budget": col_budget}) as s:
             tables = spider2.table_names(db, platform)
@@ -85,14 +87,8 @@ def _pipeline(ex: dict, model: str, col_budget: int, max_repairs: int, use_plann
         row["retrieved_tables"] = tables
         row["plan"] = steps
 
-        # EX: compare the predicted result table against the gold-result CSV.
-        gold_csv = spider2.gold_result_path(iid)
-        if result.ok and gold_csv.exists():
-            row["ex"] = spider2_score.score_csv(result.rows, str(gold_csv))
-        else:
-            row["ex"] = 0
-            if not gold_csv.exists():
-                row["error"] = f"no gold result CSV: {gold_csv.name}"
+        # EX: compare the predicted result table against the accepted gold-result CSVs.
+        row["ex"] = spider2_score.score(result.rows, golds, ignore_order) if result.ok else 0
 
         explanation = None
         if result.ok:
@@ -114,7 +110,7 @@ def _pipeline(ex: dict, model: str, col_budget: int, max_repairs: int, use_plann
         row["explanation"] = explanation
     except Exception as e:
         row.setdefault("pred", "")
-        row["ex"] = 0
+        row.setdefault("ex", 0)  # a crash after scoring (e.g. in the explainer) keeps the score
         row["error"] = f"{type(e).__name__}: {e}"
     tr.link(answer=row.get("explanation"), sql=row.get("pred", ""),
             tables=row.get("retrieved_tables"), ddl=locals().get("schema", ""))
@@ -192,56 +188,48 @@ def main() -> None:
 
 
 def _selfcheck():
-    # Offline end-to-end on synthetic fixtures: build a tiny Spider2 SQLite example, stub the
-    # LLM calls (agent/planner/explainer), and run the pipeline through to a scored row.
-    import csv
-    import sqlite3
+    # Offline end-to-end on a miniature clone in the real layout, with the LLM calls stubbed.
+    import os
     import tempfile
-    from pathlib import Path
+    from unittest import mock
 
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp) / "spider2-lite"
-        (root / "evaluation_suite" / "gold" / "sql").mkdir(parents=True)
-        (root / "evaluation_suite" / "gold" / "exec_result").mkdir(parents=True)
-        sq = root / "resource" / "databases" / "sqlite"
-        sq.mkdir(parents=True)
-        con = sqlite3.connect(str(sq / "shop.sqlite"))
-        con.execute("CREATE TABLE orders(id INTEGER, total REAL)")
-        con.executemany("INSERT INTO orders VALUES (?, ?)", [(1, 10.0), (2, 20.0)])
-        con.commit()
-        con.close()
-        ex = {"instance_id": "local001", "db": "shop", "question": "count orders",
-              "external_knowledge": None, "platform": "sqlite"}
-        (root / "spider2-lite.jsonl").write_text(json.dumps(ex))
-        (root / "evaluation_suite" / "gold" / "sql" / "local001.sql").write_text(
-            "SELECT COUNT(*) FROM orders")
-        with open(root / "evaluation_suite" / "gold" / "exec_result" / "local001.csv", "w",
-                  newline="") as f:
-            csv.writer(f).writerows([["cnt"], ["2"]])
+    def boom(*a, **k):
+        raise RuntimeError("explainer down")
 
-        # stub the three LLM entry points so no API is needed
-        orig = (agent.generate_sql, agent.repair_sql, planner.plan, explainer.explain)
-        agent.generate_sql = lambda *a, **k: "SELECT COUNT(*) FROM orders"
-        agent.repair_sql = lambda *a, **k: "SELECT COUNT(*) FROM orders"
-        planner.plan = lambda *a, **k: ["count the orders"]
-        explainer.explain = lambda *a, **k: "There are 2 orders."
-        old = config.SPIDER2_DIR
-        config.SPIDER2_DIR = root
+    no_login = {k: v for k, v in os.environ.items()
+                if k != "GOOGLE_CLOUD_PROJECT" and not k.startswith("SNOWFLAKE_")}
+    with tempfile.TemporaryDirectory() as tmp, \
+            mock.patch.object(config, "SPIDER2_DIR", spider2._fixture(tmp)), \
+            mock.patch.dict(os.environ, no_login, clear=True), \
+            mock.patch.object(agent, "generate_sql", lambda *a, **k: "SELECT COUNT(*) FROM orders"), \
+            mock.patch.object(agent, "repair_sql", lambda *a, **k: "SELECT COUNT(*) FROM orders"), \
+            mock.patch.object(planner, "plan", lambda *a, **k: ["count the orders"]), \
+            mock.patch.object(explainer, "explain", lambda *a, **k: "There are 2 orders."):
         spider2.load_tables.cache_clear()
-        try:
-            row = _pipeline(ex, "stub", 40, 3, True, True, 0.55, True)
-            assert row["exec_ok"] and row["ex"] == 1, row  # scored against the gold CSV
-            assert row["pred"].startswith("SELECT COUNT") and row["plan"] == ["count the orders"]
-            assert row["retrieved_tables"] == ["orders"], row
-            assert "confidence" in row and row["abstain"] is False, row
-            assert row["explanation"] == "There are 2 orders."
-            assert row["trace"]["steps"][0]["name"] == "retrieve", row["trace"]
-            s = _summary([row])
-            assert s["ex_overall"] == 100.0 and s["ex_by_platform"] == {"sqlite": 100.0}, s
-        finally:
-            (agent.generate_sql, agent.repair_sql, planner.plan, explainer.explain) = orig
-            config.SPIDER2_DIR = old
-            spider2.load_tables.cache_clear()
+        exs = {e["instance_id"]: e for e in spider2.load_examples()}
+
+        def run(iid):
+            return _pipeline(exs[iid], "stub", 40, 3, True, True, 0.55, True)
+
+        row = run("local001")
+        assert row["exec_ok"] and row["ex"] == 1 and "error" not in row, row
+        assert row["gold"] is None  # no gold SQL released for it, still scored
+        assert row["pred"].startswith("SELECT COUNT") and row["plan"] == ["count the orders"]
+        assert row["retrieved_tables"] == ["orders"], row
+        assert "confidence" in row and row["abstain"] is False, row
+        assert row["explanation"] == "There are 2 orders."
+        assert row["trace"]["steps"][0]["name"] == "retrieve", row["trace"]
+        with mock.patch.object(explainer, "explain", boom):
+            late = run("local001")
+        assert late["ex"] == 1 and "explainer down" in late["error"], late
+
+        # no warehouse login: a failed run, not a silent wrong answer
+        bq = run("bq001")
+        assert bq["ex"] == 0 and "WarehouseUnavailable" in bq["error"], bq
+        s = _summary([row, bq])
+        assert s["exec_fail"] == 1 and s["ex_overall"] == 50.0, s
+        assert s["ex_by_platform"] == {"bigquery": 0.0, "sqlite": 100.0}, s
+    spider2.load_tables.cache_clear()
     print("run_spider2 selfcheck ok")
 
 

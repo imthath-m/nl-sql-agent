@@ -65,15 +65,18 @@ def _fmt_type(t) -> str:
     return f" {t}" if t else ""
 
 
-def to_ddl(tables: list) -> str:
+def to_ddl(tables: list, totals: dict | None = None) -> str:
     """Render `(name, [(col, type), ...])` tables as CREATE-TABLE-ish text for the generator.
 
-    A pruned table is annotated so the generator knows columns were dropped.
+    `totals` maps table name -> column count before pruning; a table that lost columns is
+    annotated so the generator knows.
     """
     blocks = []
     for name, cols in tables:
         lines = ",\n".join(f"  {c}{_fmt_type(t)}" for c, t in cols)
-        blocks.append(f"CREATE TABLE {name} (\n{lines}\n);")
+        total = (totals or {}).get(name, len(cols))
+        note = f" -- {len(cols)} of {total} columns shown" if total > len(cols) else ""
+        blocks.append(f"CREATE TABLE {name} ({note}\n{lines}\n);")
     return "\n\n".join(blocks)
 
 
@@ -104,6 +107,9 @@ def _selfcheck():
     ddl = to_ddl(pruned)
     assert ddl.startswith("CREATE TABLE t (") and "customer_name INT" not in ddl
     assert "customer_name STR" in ddl, ddl
+    assert "columns shown" not in ddl
+    assert "-- 2 of 52 columns shown" in to_ddl(pruned, {"t": len(wide)})
+    assert "columns shown" not in to_ddl([("s", small)], {"s": 2})  # nothing dropped, no note
     print("wide_schema selfcheck ok")
 
 

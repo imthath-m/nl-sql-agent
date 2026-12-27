@@ -335,6 +335,17 @@ def _selfcheck():
         with reply("SELECT 2"):
             assert _complete("empty", "m") == "SELECT 2"
 
+        # dialects: SQLite prompts are untouched, warehouse ones differ and never share a cached reply
+        assert _for_dialect(PROMPT, "sqlite") is PROMPT
+        bq = _for_dialect(PROMPT, "bigquery")
+        assert "BigQuery" in bq and "expert SQLite" not in bq and "Snowflake" not in bq
+        before = len(calls)
+        with reply("SELECT 3"):
+            for dialect in ("sqlite", "bigquery", "snowflake", "bigquery"):
+                generate_sql("q", "", "s", "m", dialect=dialect)
+                repair_sql("q", "", "s", "bad", "err", "m", dialect=dialect)
+        assert len(calls) - before == 6, "three dialects x two prompts, the repeat is cached"
+
         # no key: refuse before building a client; a proxy-injected key needs explicit opt-in
         with mock.patch(f"{__name__}._oai_client", None):
             os.environ["OPENAI_API_KEY"] = ""

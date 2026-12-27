@@ -7,9 +7,9 @@ Phase-7 component. Spider 2.0-Lite examples live on three backends. This adapter
   bigquery   — run via google-cloud-bigquery (optional dependency).
   snowflake  — run via snowflake-connector-python (optional dependency).
 
-Live BigQuery/Snowflake execution is NOT required to score Spider2-Lite (we compare against
-the released gold-result CSVs via spider2_score), so the warehouse clients are optional and
-deliberately kept out of requirements.txt. When a warehouse example is run without the client
+The gold results ship as CSVs, so only the predicted query has to run. The SQLite questions need
+no warehouse at all, so the warehouse clients are optional and deliberately kept out of
+requirements.txt. When a warehouse example is run without the client
 library or its credentials, `execute` raises `WarehouseUnavailable` with an actionable message
 rather than failing obscurely; the runner records that as the example's error.
 
@@ -37,7 +37,7 @@ def _run_bigquery(sql: str) -> executor.ExecResult:
     except ImportError:
         raise WarehouseUnavailable(
             "BigQuery execution needs the optional 'google-cloud-bigquery' package "
-            "(pip install google-cloud-bigquery). Scoring uses the gold-result CSVs instead."
+            "(pip install google-cloud-bigquery). Until then this question scores 0."
         )
     _need(os.environ.get("GOOGLE_CLOUD_PROJECT"),
           "BigQuery execution needs GOOGLE_CLOUD_PROJECT set (+ ADC credentials).")
@@ -55,7 +55,7 @@ def _run_snowflake(sql: str) -> executor.ExecResult:
     except ImportError:
         raise WarehouseUnavailable(
             "Snowflake execution needs the optional 'snowflake-connector-python' package "
-            "(pip install snowflake-connector-python). Scoring uses the gold-result CSVs instead."
+            "(pip install snowflake-connector-python). Until then this question scores 0."
         )
     for var in ("SNOWFLAKE_ACCOUNT", "SNOWFLAKE_USER", "SNOWFLAKE_PASSWORD"):
         _need(os.environ.get(var), f"Snowflake execution needs {var} set.")
@@ -89,30 +89,17 @@ def execute(sql: str, example: dict) -> executor.ExecResult:
 
 
 def _selfcheck():
-    import sqlite3
     import tempfile
-    from pathlib import Path
+    from unittest import mock
 
     from . import config
 
     # sqlite path routes through the local executor and returns rows.
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp) / "spider2-lite"
-        sq = root / "resource" / "databases" / "sqlite"
-        sq.mkdir(parents=True)
-        con = sqlite3.connect(str(sq / "shop.sqlite"))
-        con.execute("CREATE TABLE t(x INTEGER)")
-        con.executemany("INSERT INTO t VALUES (?)", [(1,), (2,)])
-        con.commit()
-        con.close()
-        old = config.SPIDER2_DIR
-        config.SPIDER2_DIR = root
-        try:
-            res = execute("SELECT x FROM t ORDER BY x", {"instance_id": "local1", "db": "shop",
-                                                          "platform": "sqlite"})
-            assert res.ok and res.rows == [(1,), (2,)], res
-        finally:
-            config.SPIDER2_DIR = old
+    with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+        config, "SPIDER2_DIR", spider2._fixture(tmp)
+    ):
+        res = execute("SELECT id FROM orders ORDER BY id", {"instance_id": "local001", "db": "shop"})
+        assert res.ok and res.rows == [(1,), (2,)], res
 
     # bigquery/snowflake without the client lib -> a clear, actionable error (not a crash).
     for platform in ("bigquery", "snowflake"):

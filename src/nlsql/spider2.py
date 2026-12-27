@@ -5,20 +5,23 @@ layout (see the README "Data setup" section for the user-side clone):
 
     spider2-lite/
       spider2-lite.jsonl              # examples: instance_id, db, question, external_knowledge
-      evaluation_suite/gold/sql/<id>.sql          # gold SQL (dialect-native)
-      evaluation_suite/gold/exec_result/<id>.csv  # gold result table (what we score against)
+      evaluation_suite/gold/exec_result/<id>_a.csv, _b, …  # accepted gold result tables (a few
+                                                  # questions have a single <id>.csv instead)
+      evaluation_suite/gold/spider2lite_eval.jsonl  # per-question scoring rules
+      evaluation_suite/gold/sql/<id>.sql          # gold SQL, released for under half the questions
       resource/documents/<name>.md                # external-knowledge docs
       resource/databases/<platform>/<db>/**.json  # per-table schema descriptors
-      resource/databases/sqlite/<db>.sqlite       # local SQLite DBs (executable here)
+      resource/databases/spider2-localdb/<db>.sqlite  # local SQLite DBs (separate download)
 
 The platform (bigquery / snowflake / sqlite) is inferred from the instance-id prefix
-(`bq…`, `sf…`, `local…`). Everything reads `config.SPIDER2_DIR` at call time and raises a
+(`bq…`/`ga…`, `sf…`, `local…`). Everything reads `config.SPIDER2_DIR` at call time and raises a
 clear FileNotFoundError when an expected file is missing, so a partial clone fails loudly.
 Live BigQuery/Snowflake execution is a separate concern (see warehouse.py); this module only
 loads text + gold results, so it needs no warehouse credentials.
 """
 import json
 import random
+import re
 import sqlite3
 from functools import lru_cache
 from pathlib import Path
@@ -35,7 +38,7 @@ def platform_of(instance_id: str) -> str:
     p = instance_id.lower()
     if p.startswith("sf"):
         return "snowflake"
-    if p.startswith("bq"):
+    if p.startswith(("bq", "ga")):  # ga = Google Analytics, hosted on BigQuery
         return "bigquery"
     if p.startswith("local"):
         return "sqlite"
@@ -89,26 +92,62 @@ def external_knowledge(example: dict) -> str:
     return "\n\n".join(out)
 
 
-def gold_sql(instance_id: str) -> str:
-    """Dialect-native gold SQL for an instance."""
-    p = _root() / "evaluation_suite" / "gold" / "sql" / f"{instance_id}.sql"
-    if not p.exists():
-        raise FileNotFoundError(f"missing gold SQL: {p}")
-    return p.read_text().strip()
+def _gold_dir() -> Path:
+    return _root() / "evaluation_suite" / "gold"
 
 
-def gold_result_path(instance_id: str) -> Path:
-    """Path to the gold execution-result CSV (scored by spider2_score)."""
-    return _root() / "evaluation_suite" / "gold" / "exec_result" / f"{instance_id}.csv"
+def gold_sql(instance_id: str) -> str | None:
+    """Dialect-native gold SQL, or None: Spider2 releases it for only part of the questions."""
+    p = _gold_dir() / "sql" / f"{instance_id}.sql"
+    return p.read_text(encoding="utf-8").strip() if p.exists() else None
+
+
+@lru_cache(maxsize=None)
+def _eval_rules(path: Path) -> dict:
+    """instance_id -> scoring rules (`condition_cols`, `ignore_order`)."""
+    if not path.exists():
+        raise FileNotFoundError(f"missing scoring rules: {path}")
+    rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    return {r["instance_id"]: r for r in rows}
+
+
+def gold_results(instance_id: str) -> tuple[list, bool]:
+    """([(gold CSV path, condition_cols), ...], ignore_order): the args spider2_score.score takes.
+
+    Any one table is an accepted answer. Raises when the instance has none. `condition_cols`
+    is resolved per file the way the official evaluator does it, oddities included.
+    """
+    rules = _eval_rules(_gold_dir() / "spider2lite_eval.jsonl").get(instance_id, {})
+    cols, order = rules.get("condition_cols") or [], rules.get("ignore_order", False)
+    base = _gold_dir() / "exec_result"
+    single = base / f"{instance_id}.csv"
+    if single.exists():
+        return [(single, cols)], order
+    name = re.compile(rf"{re.escape(instance_id)}_[a-z]\.csv")
+    paths = sorted(p for p in base.glob(f"{instance_id}_*.csv") if name.fullmatch(p.name))
+    if not paths:
+        raise FileNotFoundError(f"no gold result CSV for {instance_id} under {base}")
+    if cols in ([], [[]], [None]):
+        cols = [[]] * len(paths)
+    elif len(paths) > 1 and not all(isinstance(c, list) for c in cols):
+        cols = [cols] * len(paths)
+    # Official quirks kept so scores stay comparable. A lone `_a` file with flat columns uses only
+    # the first: [1, 2] checks column 1, and [0, 4] checks all columns, as 0 reads as "none
+    # listed". Files beyond the end of a too-short list never match.
+    return [(p, c if isinstance(c, list) else [c] if c else []) for p, c in zip(paths, cols)], order
 
 
 def sqlite_path(db: str) -> Path:
     """Local SQLite file for a `sqlite`-platform db (executable via executor.py)."""
-    base = _root() / "resource" / "databases" / "sqlite"
-    for cand in (base / f"{db}.sqlite", base / db / f"{db}.sqlite", base / db / f"{db}.db"):
+    base = _root() / "resource" / "databases"
+    # Spider2's setup guide says spider2-localdb/, its evaluator reads databases/ itself.
+    for cand in (base / "spider2-localdb" / f"{db}.sqlite", base / f"{db}.sqlite"):
         if cand.exists():
             return cand
-    raise FileNotFoundError(f"missing SQLite DB for {db!r} under {base}")
+    raise FileNotFoundError(
+        f"missing SQLite DB {db}.sqlite under {base / 'spider2-localdb'} (a separate Spider2 "
+        f"download, see README 'Data setup')"
+    )
 
 
 def _sqlite_tables(path: Path) -> list:
@@ -132,8 +171,9 @@ def _json_tables(db_dir: Path) -> list:
     """Tables from BigQuery/Snowflake per-table JSON descriptors under db_dir.
 
     Uses the flattened nested column list when present (repeated/STRUCT fields matter for
-    the generator). Sharded tables that share an identical column signature (e.g. GA4
-    events_YYYYMMDD) collapse to one representative, so the prompt is not flooded with copies.
+    the generator). Date-sharded tables with identical columns (e.g. GA4 events_YYYYMMDD)
+    collapse to one representative, so the prompt is not flooded with copies. Names are fully
+    qualified: a bare table name does not resolve on BigQuery or Snowflake.
     """
     tables, seen = [], set()
     for jf in sorted(db_dir.glob("**/*.json")):
@@ -147,11 +187,11 @@ def _json_tables(db_dir: Path) -> list:
         types = d.get("nested_column_types") if d.get("nested_column_names") else d.get("column_types")
         types = types or []
         types = types + [""] * (len(cols) - len(types))
-        sig = tuple(cols)
+        name = d.get("table_fullname") or d.get("table_name") or jf.stem
+        sig = (re.sub(r"\d+", "#", name), *cols)
         if sig in seen:  # collapse date-sharded duplicates
             continue
         seen.add(sig)
-        name = d.get("table_name") or jf.stem
         tables.append((name, list(zip(cols, types))))
     return tables
 
@@ -178,83 +218,105 @@ def schema_ddl(db: str, platform: str, question: str = "", evidence: str = "",
                col_budget: int | None = None) -> str:
     """CREATE-TABLE-ish DDL for the generator, wide tables pruned to the relevant columns."""
     budget = col_budget or config.SPIDER2_COL_BUDGET
-    pruned = wide_schema.prune(list(load_tables(db, platform)), question, evidence, budget)
-    return wide_schema.to_ddl(pruned)
+    full = load_tables(db, platform)
+    pruned = wide_schema.prune(list(full), question, evidence, budget)
+    return wide_schema.to_ddl(pruned, {name: len(cols) for name, cols in full})
+
+
+def _fixture(tmp: str) -> Path:
+    """A miniature clone in the real Spider2 layout; also used by the other phase-7 selfchecks."""
+    root = Path(tmp) / "spider2-lite"
+    files = {
+        "spider2-lite.jsonl": "\n".join(json.dumps(e) for e in [
+            {"instance_id": "bq001", "db": "ga4", "question": "total revenue by channel",
+             "external_knowledge": "note.md"},
+            {"instance_id": "ga002", "db": "ga4", "question": "sessions", "external_knowledge": None},
+            {"instance_id": "sf_bq009", "db": "SHOP", "question": "orders", "external_knowledge": None},
+            {"instance_id": "local001", "db": "shop", "question": "how many orders",
+             "external_knowledge": None},
+        ]),
+        "resource/documents/note.md": "revenue = price * qty",
+        "evaluation_suite/gold/spider2lite_eval.jsonl": "\n".join(json.dumps(r) for r in [
+            {"instance_id": "bq001", "condition_cols": [[0], [1]], "ignore_order": True},
+            {"instance_id": "ga002", "condition_cols": [0, 1], "ignore_order": True},
+            {"instance_id": "sf_bq009", "condition_cols": [1], "ignore_order": True},
+            {"instance_id": "local001", "condition_cols": [], "ignore_order": True},
+        ]),
+        "evaluation_suite/gold/sql/bq001.sql": "SELECT 1\n",  # the only released gold SQL
+        "evaluation_suite/gold/exec_result/bq001_a.csv": "n\n1\n",
+        "evaluation_suite/gold/exec_result/bq001_b.csv": "x,n\n9,1\n",
+        "evaluation_suite/gold/exec_result/ga002.csv": "a,b\n1,2\n",
+        "evaluation_suite/gold/exec_result/sf_bq009_a.csv": "a,b\n1,2\n",
+        "evaluation_suite/gold/exec_result/sf_bq009_b.csv": "a,b\n3,4\n",
+        "evaluation_suite/gold/exec_result/local001_a.csv": "cnt\n2\n",
+    }
+    # a wide BigQuery table in two date shards, plus a different table with the same columns
+    cols = [f"c{i}" for i in range(30)] + ["revenue", "channel"]
+    types = ["INT64"] * 30 + ["FLOAT64", "STRING"]
+    for name in ("events_20210101", "events_20210102", "archive"):
+        files[f"resource/databases/bigquery/ga4/proj.web/{name}.json"] = json.dumps(
+            {"table_name": name, "table_fullname": f"proj.web.{name}",
+             "column_names": cols, "column_types": types})
+    for rel, text in files.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+    local = root / "resource" / "databases" / "spider2-localdb"
+    local.mkdir()
+    con = sqlite3.connect(str(local / "shop.sqlite"))
+    con.execute("CREATE TABLE orders(id INTEGER, total REAL)")
+    con.executemany("INSERT INTO orders VALUES (?, ?)", [(1, 10.0), (2, 20.0)])
+    con.commit()
+    con.close()
+    return root
 
 
 def _selfcheck():
-    import csv
     import tempfile
+    from unittest import mock
 
     from . import spider2_score
 
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp) / "spider2-lite"
-        (root / "evaluation_suite" / "gold" / "sql").mkdir(parents=True)
-        (root / "evaluation_suite" / "gold" / "exec_result").mkdir(parents=True)
-        (root / "resource" / "documents").mkdir(parents=True)
-        bq_dir = root / "resource" / "databases" / "bigquery" / "ga" / "dataset"
-        bq_dir.mkdir(parents=True)
-        sq_dir = root / "resource" / "databases" / "sqlite"
-        sq_dir.mkdir(parents=True)
-
-        # examples (one BigQuery, one SQLite) + external knowledge doc + gold sql/result
-        exs = [
-            {"instance_id": "bq001", "db": "ga", "question": "total revenue by channel",
-             "external_knowledge": "note.md"},
-            {"instance_id": "local001", "db": "shop", "question": "how many orders",
-             "external_knowledge": None},
-        ]
-        (root / "spider2-lite.jsonl").write_text("\n".join(json.dumps(e) for e in exs))
-        (root / "resource" / "documents" / "note.md").write_text("revenue = price * qty")
-        (root / "evaluation_suite" / "gold" / "sql" / "bq001.sql").write_text("SELECT 1")
-        with open(root / "evaluation_suite" / "gold" / "exec_result" / "bq001.csv", "w", newline="") as f:
-            csv.writer(f).writerows([["n"], ["1"]])
-
-        # a wide BigQuery table (> budget) + a date-sharded duplicate to test collapse
-        wide = {
-            "table_name": "events",
-            "column_names": [f"c{i}" for i in range(30)] + ["revenue", "channel"],
-            "column_types": ["INT"] * 30 + ["FLOAT", "STRING"],
-        }
-        (bq_dir / "events_20210101.json").write_text(json.dumps(wide))
-        (bq_dir / "events_20210102.json").write_text(json.dumps(wide))  # same signature -> collapsed
-
-        # a small SQLite db
-        con = sqlite3.connect(str(sq_dir / "shop.sqlite"))
-        con.execute("CREATE TABLE orders(id INTEGER, total REAL)")
-        con.commit()
-        con.close()
-
-        old = config.SPIDER2_DIR
-        config.SPIDER2_DIR = root
+    with tempfile.TemporaryDirectory() as tmp, mock.patch.object(config, "SPIDER2_DIR", _fixture(tmp)):
         load_tables.cache_clear()
+        got = load_examples()
+        assert [e["platform"] for e in got] == ["bigquery", "bigquery", "snowflake", "sqlite"], got
+
+        split = held_in_split(got, 1)
+        assert len(split) == 1 and held_in_split(got, 1) == split  # deterministic
+        assert external_knowledge(got[0]) == "revenue = price * qty"
+        assert external_knowledge(got[1]) == ""  # no doc
+        assert gold_sql("bq001") == "SELECT 1" and gold_sql("ga002") is None
+
+        def golds(iid):
+            found, ignore_order = gold_results(iid)
+            assert ignore_order is True
+            return [(p.name, cols) for p, cols in found]
+
+        assert golds("bq001") == [("bq001_a.csv", [0]), ("bq001_b.csv", [1])]  # one list per file
+        assert golds("ga002") == [("ga002.csv", [0, 1])]  # unsuffixed file
+        assert golds("sf_bq009") == [("sf_bq009_a.csv", [1]), ("sf_bq009_b.csv", [1])]  # shared list
+        assert golds("local001") == [("local001_a.csv", [])]
         try:
-            got = load_examples()
-            assert [e["platform"] for e in got] == ["bigquery", "sqlite"], got
-            assert platform_of("sf_bq009") == "snowflake"
+            gold_results("bq00")  # must not pick up bq001_a.csv
+            raise AssertionError("expected FileNotFoundError")
+        except FileNotFoundError:
+            pass
+        assert spider2_score.score([(1,)], *gold_results("bq001")) == 1
 
-            split = held_in_split(got, 1)
-            assert len(split) == 1 and held_in_split(got, 1) == split  # deterministic
+        # shards collapse, distinct tables do not; names are qualified; the pruned table says so
+        assert table_names("ga4", "bigquery") == ["proj.web.archive", "proj.web.events_20210101"]
+        ddl = schema_ddl("ga4", "bigquery", "total revenue by channel", "", col_budget=2)
+        assert "revenue FLOAT64" in ddl and "channel STRING" in ddl, ddl
+        assert "c0 INT64" not in ddl and "2 of 32 columns shown" in ddl, ddl
 
-            assert external_knowledge(got[0]) == "revenue = price * qty"
-            assert external_knowledge(got[1]) == ""  # no doc
-            assert gold_sql("bq001") == "SELECT 1"
-            assert spider2_score.score_csv([(1,)], str(gold_result_path("bq001"))) == 1
-
-            # BigQuery schema: sharded duplicate collapsed to one table, wide cols pruned.
-            bq_tables = load_tables("ga", "bigquery")
-            assert len(bq_tables) == 1, bq_tables  # events_2021010{1,2} collapsed
-            ddl = schema_ddl("ga", "bigquery", "total revenue by channel", "", col_budget=2)
-            assert "revenue FLOAT" in ddl and "channel STRING" in ddl, ddl
-            assert "c0 INT" not in ddl, ddl  # non-relevant columns pruned out
-
-            # SQLite schema + path resolve.
-            assert table_names("shop", "sqlite") == ["orders"]
-            assert sqlite_path("shop").exists()
-        finally:
-            config.SPIDER2_DIR = old
-            load_tables.cache_clear()
+        assert table_names("shop", "sqlite") == ["orders"]
+        try:
+            sqlite_path("nope")
+            raise AssertionError("expected FileNotFoundError")
+        except FileNotFoundError as e:
+            assert "separate" in str(e)
+    load_tables.cache_clear()
     print("spider2 selfcheck ok")
 
 

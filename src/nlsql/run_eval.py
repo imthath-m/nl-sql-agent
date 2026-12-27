@@ -58,7 +58,8 @@ def _run_judge(rows: list[dict], limit: int, model: str | None) -> dict:
     """Judge the failing (EX=0) examples; flag ones the judge thinks were actually right."""
     from . import judge  # imported lazily — only this path needs the API
 
-    failing = [r for r in rows if r.get("ex") == 0]
+    # the judge compares against gold SQL, which Spider2 releases for only some questions
+    failing = [r for r in rows if r.get("ex") == 0 and r.get("gold")]
     if limit:
         failing = failing[:limit]
 
@@ -134,6 +135,8 @@ def _selfcheck():
     with mock.patch.object(judge, "judge", stub):
         j = _run_judge([{**r, "question": "q"} for r in run["results"]], 0, None)
     assert (j["judged"], j["judge_errors"], j["rescued_question_ids"]) == (1, 1, [2]), j
+    no_gold = [{"question_id": 4, "question": "q", "ex": 0, "pred": "SELECT 1", "gold": None}]
+    assert _run_judge(no_gold, 0, None)["judged"] == 0
     print("run_eval selfcheck ok")
 
 
