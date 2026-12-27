@@ -3,7 +3,7 @@
 Contracts:
   generate_sql(question, evidence, schema_ddl) -> one SQLite SQL string (phase-1 baseline).
   repair_sql(question, evidence, schema_ddl, prev_sql, error) -> a corrected SQL string.
-Both are single Gemini Flash calls with no execution. The executor loop (loop.solve) drives
+Both are single LLM calls (config.PROVIDER) with no execution. The executor loop (loop.solve) drives
 retries; these functions just turn a prompt into SQL. Keep both surfaces stable.
 """
 import hashlib
@@ -13,6 +13,7 @@ import re
 import threading
 import time
 from pathlib import Path
+from typing import Callable
 
 from . import config
 
@@ -95,17 +96,31 @@ def _get_client():
     return _client
 
 
+OPENAI_KEY_MSG = (
+    "no OpenAI credentials. Set OPENAI_API_KEY, or NLSQL_OPENAI_PROXY_KEY=1 if a network "
+    "proxy injects the key (requests are then sent, and billed, through that proxy)."
+)
+
+
+def openai_key() -> str | None:
+    """The key to send, or None. A keyless placeholder is used only on explicit opt-in."""
+    if os.environ.get("OPENAI_API_KEY"):
+        return os.environ["OPENAI_API_KEY"]
+    return "proxy-injected" if os.environ.get("NLSQL_OPENAI_PROXY_KEY") == "1" else None
+
+
 def _get_openai():
-    """OpenAI client. The key may be injected by a network proxy, so send a placeholder."""
+    """OpenAI client. Raises before any request when no key is configured."""
     global _oai_client
     if _oai_client is None:
         with _client_lock:
             if _oai_client is None:
+                key = openai_key()
+                if key is None:
+                    raise RuntimeError(OPENAI_KEY_MSG)
                 from openai import OpenAI
 
-                _oai_client = OpenAI(
-                    api_key=os.environ.get("OPENAI_API_KEY", "proxy-injected"), max_retries=0
-                )
+                _oai_client = OpenAI(api_key=key, max_retries=0)
     return _oai_client
 
 
@@ -118,6 +133,13 @@ def _openai_kwargs(model: str) -> dict:
     if model.startswith("gpt-4"):
         return {"temperature": 0}
     return {"reasoning_effort": reasoning_effort()}
+
+
+def run_config(model: str) -> dict:
+    """What produced a response. Part of the cache key, and stamped on checkpointed rows so a
+    resume never mixes rows from different settings. Effort is None when it is not sent."""
+    effort = _openai_kwargs(model).get("reasoning_effort") if config.PROVIDER == "openai" else None
+    return {"provider": config.PROVIDER, "model": model, "reasoning_effort": effort}
 
 
 def _call_llm(prompt: str, model: str) -> tuple[str, dict]:
@@ -152,12 +174,17 @@ def _cache_path(prompt: str, model: str) -> Path | None:
     d = os.environ.get("NLSQL_CACHE_DIR")
     if not d:
         return None
-    key = hashlib.sha256((model + "\n" + prompt).encode()).hexdigest()  # model names are provider-distinct
+    key = hashlib.sha256(json.dumps([run_config(model), prompt], sort_keys=True).encode()).hexdigest()
     return Path(d) / f"{key}.json"
 
 
-def _complete(prompt: str, model: str | None, retries: int = 3) -> str:
-    """One LLM call (config.PROVIDER), backing off on transient API/rate-limit errors. Returns clean SQL."""
+def _complete(
+    prompt: str, model: str | None, retries: int = 3, cacheable: Callable[[str], bool] = bool
+) -> str:
+    """One LLM call (config.PROVIDER), backing off on transient API/rate-limit errors. Returns clean SQL.
+
+    Only non-empty replies that pass `cacheable` are cached, so a bad reply can be retried later.
+    """
     model = model or config.MODEL
     cache = _cache_path(prompt, model)
     if cache is not None and cache.exists():
@@ -167,7 +194,7 @@ def _complete(prompt: str, model: str | None, retries: int = 3) -> str:
     for attempt in range(retries):
         try:
             text, usage = _call_llm(prompt, model)
-            if cache is not None:
+            if cache is not None and text.strip() and cacheable(text):
                 cache.parent.mkdir(parents=True, exist_ok=True)
                 tmp = cache.with_suffix(f".{threading.get_ident()}.tmp")
                 tmp.write_text(json.dumps({"model": model, "text": text, "usage": usage}))
@@ -238,3 +265,62 @@ def repair_sql(
         error=error,
     )
     return _complete(prompt, model, retries)
+
+
+def _selfcheck():
+    """Cache and credential rules, with the provider call stubbed (no network)."""
+    import tempfile
+    from unittest import mock
+
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("NLSQL_", "OPENAI_"))}
+    calls = []
+
+    def reply(text):
+        def stub(prompt, model):
+            calls.append(model)
+            return text, {}
+        return mock.patch(f"{__name__}._call_llm", stub)
+
+    with tempfile.TemporaryDirectory() as td, mock.patch.dict(
+        os.environ, {**env, "NLSQL_CACHE_DIR": td}, clear=True
+    ), mock.patch.object(config, "PROVIDER", "openai"):
+        with reply("SELECT 1"):
+            assert _complete("p", "gpt-5.6-luna") == _complete("p", "gpt-5.6-luna") == "SELECT 1"
+            assert len(calls) == 1  # second call was a cache hit
+            os.environ["NLSQL_REASONING_EFFORT"] = "high"
+            _complete("p", "gpt-5.6-luna")
+            assert len(calls) == 2, "a different reasoning effort must miss the cache"
+            with mock.patch.object(config, "PROVIDER", "gemini"):
+                _complete("p", "gpt-5.6-luna")
+            assert len(calls) == 3, "a different provider must miss the cache"
+            _complete("p", "gpt-4.1-mini")
+            del os.environ["NLSQL_REASONING_EFFORT"]
+            _complete("p", "gpt-4.1-mini")
+            assert len(calls) == 4, "effort is not sent to gpt-4*, so it must not split the cache"
+
+        # empty or rejected replies are never cached
+        with reply(" "):
+            assert _complete("empty", "m") == ""
+        with reply("junk"):
+            assert _complete("empty", "m", cacheable=lambda t: False) == "junk"
+        with reply("SELECT 2"):
+            assert _complete("empty", "m") == "SELECT 2"
+
+        # no key: refuse before building a client; a proxy-injected key needs explicit opt-in
+        with mock.patch(f"{__name__}._oai_client", None):
+            os.environ["OPENAI_API_KEY"] = ""
+            assert openai_key() is None
+            try:
+                _get_openai()
+                raise AssertionError("built an OpenAI client without a key")
+            except RuntimeError as e:
+                assert "OPENAI_API_KEY" in str(e)
+            os.environ["NLSQL_OPENAI_PROXY_KEY"] = "1"
+            assert openai_key() == "proxy-injected"
+            os.environ["OPENAI_API_KEY"] = "k"
+            assert openai_key() == "k"
+    print("agent selfcheck ok")
+
+
+if __name__ == "__main__":
+    _selfcheck()

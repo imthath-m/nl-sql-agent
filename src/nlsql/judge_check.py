@@ -6,9 +6,11 @@
 
 Writes <out>/verdicts.json and <out>/report.md: confusion matrix (judge vs EX), agreement,
 Cohen's kappa, both disagreement types, judge token cost and 10 disagreement examples.
-Verdicts checkpoint to <out>/verdicts.rows.jsonl; rows with `error` are retried on resume.
+Verdicts checkpoint to <out>/verdicts.rows.jsonl. A verdict is reused only for the same judged
+inputs and judge settings; rows with `error` (API failure or unparseable reply) are retried.
 """
 import argparse
+import hashlib
 import json
 import sys
 import threading
@@ -46,15 +48,24 @@ def _pred(r: dict) -> str:
     return r.get("pred") or r.get("pred_sql") or ""
 
 
+def _judge_kwargs(r: dict, evidence: dict) -> dict:
+    """Everything the judge sees for one row."""
+    return {"question": r.get("question", ""), "pred_sql": _pred(r), "gold_sql": r.get("gold", ""),
+            "explanation": r.get("explanation"),
+            "evidence": evidence.get(r["question_id"], r.get("evidence", ""))}
+
+
+def _input_sha(r: dict, evidence: dict) -> str:
+    return hashlib.sha256(json.dumps(_judge_kwargs(r, evidence), sort_keys=True).encode()).hexdigest()
+
+
 def _one(r: dict, evidence: dict, model: str, judge_fn: Callable) -> dict:
     """Judge one row. Never raises: failures are recorded as `error`."""
     v = {"question_id": r["question_id"], "question": r.get("question", ""), "gold": r.get("gold", ""),
          "pred": _pred(r), "ex": int(r.get("ex", 0))}
     agent.reset_usage()
     try:
-        out = judge_fn(r.get("question", ""), _pred(r), r.get("gold", ""),
-                       explanation=r.get("explanation"),
-                       evidence=evidence.get(r["question_id"], r.get("evidence", "")), model=model)
+        out = judge_fn(**_judge_kwargs(r, evidence), model=model)
         v.update(judge_correct=bool(out["correct"]), judge_score=out.get("score"),
                  judge_reason=out.get("reason", ""))
     except Exception as e:
@@ -66,19 +77,25 @@ def _one(r: dict, evidence: dict, model: str, judge_fn: Callable) -> dict:
 def run_judge(rows: list[dict], evidence: dict, out: Path, model: str, workers: int,
               judge_fn: Callable) -> list[dict]:
     ckpt = out / "verdicts.rows.jsonl"
+    cfg = agent.run_config(model)
+    by_q = {r["question_id"]: r for r in rows}
+    shas = {q: _input_sha(r, evidence) for q, r in by_q.items()}
     done: dict = {}
     if ckpt.exists():
         for line in ckpt.read_text().splitlines():
             if line.strip():
                 v = json.loads(line)
-                if "error" not in v and v.get("model") == model:
-                    done[v["question_id"]] = v
+                q = v["question_id"]
+                if ("error" not in v and v.get("run_config") == cfg
+                        and q in shas and v.get("input_sha256") == shas[q]):
+                    done[q] = {**v, "ex": int(by_q[q].get("ex", 0))}  # EX comes from this run file
     todo = [r for r in rows if r["question_id"] not in done]
     print(f"judge: {len(done)} checkpointed, {len(todo)} to run", flush=True)
     lock = threading.Lock()
 
     def work(r):
-        v = {**_one(r, evidence, model, judge_fn), "model": model}
+        v = {**_one(r, evidence, model, judge_fn), "model": model, "run_config": cfg,
+             "input_sha256": shas[r["question_id"]]}
         with lock, open(ckpt, "a") as f:
             f.write(json.dumps(v) + "\n")
         return v
@@ -152,7 +169,9 @@ def run(run_path: Path, out: Path, model: str, workers: int, limit: int, judge_f
     rows = load_rows(run_path)
     rows = rows[:limit] if limit else rows
     verdicts = run_judge(rows, evidence, out, model, workers, judge_fn)
-    rep = {"run": str(run_path), "provider": config.PROVIDER,
+    p = run_path.resolve()
+    rel = p.relative_to(config.REPO_ROOT) if p.is_relative_to(config.REPO_ROOT) else p
+    rep = {"run": str(rel), "provider": config.PROVIDER,
            "command": "python -m nlsql.judge_check " + " ".join(sys.argv[1:]),
            "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
            **analyze(verdicts, model)}
@@ -172,8 +191,9 @@ def main() -> None:
     p.add_argument("--model", default=config.JUDGE_MODEL)
     p.add_argument("--out", type=Path, default=DEFAULT_OUT)
     a = p.parse_args()
-    from . import bird, judge
+    from . import bird, judge, tune
 
+    tune.require_credentials()
     run_path = a.run or default_run()
     evidence = {e["question_id"]: e.get("evidence", "") for e in bird.load_examples()}
     run(run_path, a.out, a.model, a.workers, a.limit, judge.judge, evidence)
@@ -216,6 +236,20 @@ def _selfcheck():
         md = (out / "report.md").read_text()
         assert "Cohen's kappa" in md and "EX=0 but judge=correct" in md
         assert len(json.loads((out / "verdicts.json").read_text())["verdicts"]) == 12
+        # another run file in the same --out: only rows whose judged inputs differ are re-judged,
+        # and EX always comes from the file being checked
+        rows2 = [{**r, "ex": 1 - r["ex"], **({"pred": "SELECT 'new'"} if r["question_id"] < 3 else {})}
+                 for r in rows]
+        rp2 = Path(td) / "run2.json"
+        rp2.write_text(json.dumps({"results": rows2}))
+        seen.clear()
+        run(rp2, out, "m", 3, 0, stub, ev)
+        assert sorted(q for q, _ in seen) == [0, 1, 2], seen
+        vs = json.loads((out / "verdicts.json").read_text())["verdicts"]
+        assert [(v["pred"], v["ex"]) for v in vs] == [(r["pred"], r["ex"]) for r in rows2]
+        seen.clear()
+        run(rp2, out, "other-judge", 3, 0, stub, ev)
+        assert len(seen) == 12  # another judge model: nothing reused
         # limit + jsonl input
         jl = Path(td) / "x.rows.jsonl"
         jl.write_text("\n".join(json.dumps(r) for r in rows))

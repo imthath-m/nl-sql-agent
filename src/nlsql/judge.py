@@ -3,7 +3,7 @@
 Phase-4 eval component. A frontier model (config.JUDGE_MODEL, e.g. gemini-2.5-pro)
 reads the question, the gold SQL, the predicted SQL and its plain-language answer, and
 returns a JSON verdict. Per plan.md the judge is an *offline* check (frontier is
-offline-only), but it uses the same google-genai client as the rest of the agent.
+offline-only), but it uses the same provider client as the rest of the agent.
 
 It complements EX and the rule-based taxonomy: EX is exact result-set match, the judge
 catches semantically-right answers EX marks wrong (and semantically-wrong ones EX passes).
@@ -11,6 +11,7 @@ catches semantically-right answers EX marks wrong (and semantically-wrong ones E
 Contract:
   judge(question, pred_sql, gold_sql, explanation=None, evidence="", model=None)
     -> {"correct": bool, "score": float 0..1, "reason": str}
+    raises UnparseableVerdict when the reply holds no usable verdict (never scored as "wrong").
 """
 import json
 import re
@@ -41,21 +42,26 @@ Reply with ONLY a JSON object, no markdown:
 _JSON = re.compile(r"\{.*\}", re.DOTALL)
 
 
-def _parse(text: str) -> dict:
-    """Pull the JSON verdict out of the model text and coerce the fields."""
-    unparseable = {"correct": False, "score": 0.0, "reason": "unparseable judge output"}
+class UnparseableVerdict(ValueError):
+    """The judge replied, but not with a usable verdict."""
+
+
+def _parse(text: str) -> dict | None:
+    """Pull the JSON verdict out of the model text; None when there is no usable verdict."""
     m = _JSON.search(text or "")
     if not m:
-        return unparseable
+        return None
     try:
         obj = json.loads(m.group(0))
+        if not isinstance(obj.get("correct"), bool):  # missing, or "false" as a string
+            return None
         return {
-            "correct": bool(obj.get("correct", False)),
+            "correct": obj["correct"],
             "score": float(obj.get("score", 0.0)),
             "reason": str(obj.get("reason", "")).strip(),
         }
     except (ValueError, TypeError, AttributeError):  # malformed JSON / non-object / bad score
-        return unparseable
+        return None
 
 
 def judge(
@@ -74,20 +80,31 @@ def judge(
         pred_sql=pred_sql or "(no query)",
         explanation=explanation or "(none)",
     )
-    return _parse(agent._complete(prompt, model or config.JUDGE_MODEL))
+    text = agent._complete(prompt, model or config.JUDGE_MODEL, cacheable=lambda t: _parse(t) is not None)
+    verdict = _parse(text)
+    if verdict is None:
+        raise UnparseableVerdict(f"unparseable judge output: {text[:200]!r}")
+    return verdict
 
 
 def _selfcheck():
+    from unittest import mock
+
     ok = _parse('{"correct": true, "score": 0.9, "reason": "same aggregation over same table"}')
     assert ok == {"correct": True, "score": 0.9, "reason": "same aggregation over same table"}, ok
     fenced = _parse('```json\n{"correct": false, "score": 0.1, "reason": "wrong table"}\n```')
     assert fenced["correct"] is False and fenced["score"] == 0.1, fenced
-    bad = _parse("the model rambled with no json")
-    assert bad["correct"] is False and bad["score"] == 0.0, bad
-    broken = _parse('{"correct": true, "score": 0.9, "reason": "cut off')  # no closing brace
-    assert broken["reason"] == "unparseable judge output", broken
-    broken = _parse('{"correct": true, score: high}')  # malformed JSON
-    assert broken["correct"] is False and broken["reason"] == "unparseable judge output", broken
+    for bad in ("the model rambled with no json", "",
+                '{"correct": true, "score": 0.9, "reason": "cut off',  # no closing brace
+                '{"correct": true, score: high}',  # malformed JSON
+                '{"score": 0.9}', '{"correct": "false", "score": 0.1}'):  # no boolean verdict
+        assert _parse(bad) is None, bad
+    with mock.patch.object(agent, "_complete", lambda *a, **k: "no verdict here"):
+        try:
+            judge("q", "SELECT 1", "SELECT 1")
+            raise AssertionError("unparseable output was returned as a verdict")
+        except UnparseableVerdict as e:
+            assert "no verdict here" in str(e)
     print("judge selfcheck ok")
 
 

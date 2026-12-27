@@ -4,8 +4,8 @@
     python -m nlsql.run_all _selfcheck       # offline, no API/data
 
 Per-mode rows are appended to <out>/<mode>.rows.jsonl as they finish, so a re-run resumes
-(rows with an `error` are retried; --fresh restarts). Deltas are paired by question_id from
-the run files themselves (not runs/scores.log). Summary files land next to --out
+(rows with an `error`, or made with other settings, are re-run; --fresh restarts). Deltas are
+paired by question_id from the run files themselves (not runs/scores.log). Summary files land next to --out
 (default results/summary.{md,json}).
 """
 import argparse
@@ -25,8 +25,8 @@ EARLY_ROWS = 20  # abort if >50% of the first 20 finished rows errored
 
 
 def _has_credentials() -> bool:
-    if config.PROVIDER == "openai":  # key may be proxy-injected; nothing to check locally
-        return True
+    if config.PROVIDER == "openai":
+        return agent.openai_key() is not None
     e = os.environ
     return bool(e.get("GEMINI_API_KEY") or e.get("GOOGLE_API_KEY")
                 or e.get("GOOGLE_GENAI_USE_VERTEXAI", "").lower() in ("1", "true"))
@@ -40,13 +40,15 @@ def _git_sha() -> str:
         return "unknown"
 
 
-def _load_done(path: Path) -> dict[int, dict]:
-    """question_id -> last non-error row already on disk."""
+def _load_done(path: Path, cfg: dict) -> dict[int, dict]:
+    """question_id -> last non-error row already on disk that was made with settings `cfg`."""
     done: dict[int, dict] = {}
     if path.is_file():
         for line in path.read_text().splitlines():
             if line.strip():
                 r = json.loads(line)
+                if r.get("run_config") != cfg:
+                    continue
                 if "error" in r:
                     done.pop(r["question_id"], None)
                 else:
@@ -54,19 +56,23 @@ def _load_done(path: Path) -> dict[int, dict]:
     return done
 
 
-def run_mode(mode: str, fn, subset: list[dict], out: Path, workers: int, fresh: bool) -> list[dict]:
-    """Run fn(example)->row over subset with checkpointing; returns rows in subset order."""
+def run_mode(mode: str, fn, subset: list[dict], out: Path, workers: int, fresh: bool,
+             cfg: dict) -> list[dict]:
+    """Run fn(example)->row over subset with checkpointing; returns rows in subset order.
+
+    Rows are stamped with `cfg` (provider, model and mode settings); only matching rows resume.
+    """
     path = out / f"{mode}.rows.jsonl"
     if fresh and path.is_file():
         path.unlink()
-    done = _load_done(path)
+    done = _load_done(path, cfg)
     todo = [ex for ex in subset if ex["question_id"] not in done]
     print(f"[{mode}] {len(done)} cached, {len(todo)} to run", flush=True)
     seen = errs = 0
     with ThreadPoolExecutor(max_workers=workers) as pool, open(path, "a") as f:
         futs = [pool.submit(fn, ex) for ex in todo]
         for fut in as_completed(futs):
-            row = fut.result()
+            row = {**fut.result(), "run_config": cfg}
             f.write(json.dumps(row) + "\n")
             f.flush()
             done[row["question_id"]] = row
@@ -165,6 +171,8 @@ def main() -> None:
     a = p.parse_args()
 
     if not _has_credentials():
+        if config.PROVIDER == "openai":
+            sys.exit("ERROR: " + agent.OPENAI_KEY_MSG)
         sys.exit("ERROR: no Gemini credentials. Set GEMINI_API_KEY (or GOOGLE_API_KEY, or Vertex: "
                  "GOOGLE_GENAI_USE_VERTEXAI=true + GOOGLE_CLOUD_PROJECT/GOOGLE_CLOUD_LOCATION) and re-run.")
     if not a.skip_fetch:
@@ -180,11 +188,15 @@ def main() -> None:
         "phase3": lambda ex: run_phase3._one(ex, a.model, a.max_repairs, a.top_k, True),
     }
     mods = {"baseline": run_baseline, "loop": run_loop, "phase3": run_phase3}
+    base_cfg = agent.run_config(a.model)
+    loop_cfg = {**base_cfg, "max_repairs": a.max_repairs}
+    cfgs = {"baseline": base_cfg, "loop": loop_cfg,
+            "phase3": {**loop_cfg, "top_k": a.top_k, "embed_model": config.EMBED_MODEL}}
     ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     sha = _git_sha()
     runs = {}
     for m in MODES:
-        rows = run_mode(m, fns[m], subset, a.out, a.workers, a.fresh)
+        rows = run_mode(m, fns[m], subset, a.out, a.workers, a.fresh, cfgs[m])
         summary = {**mods[m]._summary(rows), "mode": m, "seed": a.seed, "n": len(rows),
                    "question_ids": [r["question_id"] for r in rows], "model": a.model, "provider": config.PROVIDER,
                    "reasoning_effort": agent.reasoning_effort(), "commit": sha, "timestamp": ts}
@@ -211,21 +223,30 @@ def _selfcheck():
         out.mkdir(parents=True)
 
         # resume: done rows are skipped, error rows retried, --fresh restarts
-        calls = []
+        calls, cfg = [], {"model": "m"}
         def fn(ex):
             calls.append(ex["question_id"])
             return row(ex["question_id"], 1)
-        (out / "x.rows.jsonl").write_text(json.dumps(row(0, 1)) + "\n" + json.dumps(row(1, 0, err=True)) + "\n")
-        rows = run_mode("x", fn, subset, out, 2, fresh=False)
+        (out / "x.rows.jsonl").write_text("".join(
+            json.dumps({**r, "run_config": cfg}) + "\n" for r in (row(0, 1), row(1, 0, err=True))))
+        rows = run_mode("x", fn, subset, out, 2, False, cfg)
         assert sorted(calls) == [1, 2, 3] and [r["question_id"] for r in rows] == [0, 1, 2, 3]
-        assert not any("error" in r for r in rows) and set(_load_done(out / "x.rows.jsonl")) == {0, 1, 2, 3}
+        assert not any("error" in r for r in rows) and set(_load_done(out / "x.rows.jsonl", cfg)) == {0, 1, 2, 3}
         calls.clear()
-        run_mode("x", fn, subset, out, 2, fresh=True)
+        run_mode("x", fn, subset, out, 2, True, cfg)
         assert sorted(calls) == [0, 1, 2, 3]
+
+        # rows from another model are never reused, and both sets stay on disk
+        calls.clear()
+        rows = run_mode("x", fn, subset, out, 2, False, {"model": "other"})
+        assert sorted(calls) == [0, 1, 2, 3] and all(r["run_config"] == {"model": "other"} for r in rows)
+        calls.clear()
+        run_mode("x", fn, subset, out, 2, False, cfg)
+        assert not calls
 
         # all-error mode aborts loudly
         try:
-            run_mode("bad", lambda ex: row(ex["question_id"], 0, err=True), subset, out, 2, True)
+            run_mode("bad", lambda ex: row(ex["question_id"], 0, err=True), subset, out, 2, True, cfg)
             raise AssertionError("should abort")
         except SystemExit as e:
             assert "ABORT" in str(e)

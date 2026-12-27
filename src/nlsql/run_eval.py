@@ -63,14 +63,19 @@ def _run_judge(rows: list[dict], limit: int, model: str | None) -> dict:
         failing = failing[:limit]
 
     def _j(r: dict) -> dict:
-        v = judge.judge(r["question"], r.get("pred", ""), r["gold"], r.get("explanation"), model=model)
+        try:
+            v = judge.judge(r["question"], r.get("pred", ""), r["gold"], r.get("explanation"), model=model)
+        except judge.UnparseableVerdict as e:
+            v = {"error": str(e)}
         return {"question_id": r["question_id"], **v}
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         verdicts = list(pool.map(_j, failing))
-    rescued = [v for v in verdicts if v["correct"]]  # EX=0 but judge says it answered the question
+    ok = [v for v in verdicts if "error" not in v]
+    rescued = [v for v in ok if v["correct"]]  # EX=0 but judge says it answered the question
     return {
-        "judged": len(verdicts),
+        "judged": len(ok),
+        "judge_errors": len(verdicts) - len(ok),  # unparseable replies, not counted as verdicts
         "judge_correct": len(rescued),  # candidate false-negatives of the EX metric
         "rescued_question_ids": [v["question_id"] for v in rescued],
         "verdicts": verdicts,
@@ -117,6 +122,18 @@ def _selfcheck():
     assert rep["schema_linking"]["retriever_recall_mean"] == round(2 / 3, 4), rep  # row 2 dropped 'a'
     assert abs(rep["cost"]["est_cost_usd"] - 0.30) < 1e-9, rep  # 1M input * 0.30/1M
     assert "judge" not in rep
+
+    from unittest import mock
+
+    from . import judge
+
+    def stub(question, pred, gold, explanation=None, model=None):
+        if not pred:
+            raise judge.UnparseableVerdict("junk")
+        return {"correct": True, "score": 1.0, "reason": ""}
+    with mock.patch.object(judge, "judge", stub):
+        j = _run_judge([{**r, "question": "q"} for r in run["results"]], 0, None)
+    assert (j["judged"], j["judge_errors"], j["rescued_question_ids"]) == (1, 1, [2]), j
     print("run_eval selfcheck ok")
 
 

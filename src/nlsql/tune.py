@@ -12,7 +12,8 @@ Protocol (in this order, enforced in code):
   4. Run them on dev; winner = best dev EX (v1 kept unless a variant strictly beats it).
   5. Freeze the winner to <out>/winner.json, then (and only then) run v1 + winner on held-out.
   6. Paired exact McNemar + bootstrap CI on held-out; report.md / report.json.
-Rows checkpoint to <out>/<split>_<prompt>.rows.jsonl; rows with `error` are retried on resume.
+Rows checkpoint to <out>/<split>_<prompt>.rows.jsonl; rows with `error`, or from another provider,
+model or reasoning effort, are re-run on resume.
 Respects NLSQL_CACHE_DIR (agent response cache) but never forces it.
 """
 import argparse
@@ -42,7 +43,10 @@ NO_KEY_MSG = (
 
 def require_credentials() -> None:
     """Fail fast (exit 2) before any data loading or API call when no credentials are set."""
-    if config.PROVIDER == "openai":  # key may be proxy-injected; nothing to check locally
+    if config.PROVIDER == "openai":
+        if agent.openai_key() is None:
+            print("ERROR: " + agent.OPENAI_KEY_MSG, file=sys.stderr)
+            sys.exit(2)
         return
     env = os.environ
     vertex = env.get("GOOGLE_GENAI_USE_VERTEXAI", "").lower() in ("1", "true") and env.get(
@@ -114,6 +118,7 @@ def _one(ex: dict, prompt_name: str, template: str, model: str, be: Backend) -> 
         "gold": ex["SQL"],
         "prompt": prompt_name,
         "prompt_sha256": sha256(template),
+        "run_config": agent.run_config(model),
     }
     agent.reset_usage()
     t0 = time.time()
@@ -145,14 +150,14 @@ def run_prompt(
 ) -> list[dict]:
     """Run one prompt on one split with per-row checkpoint/resume. Rows in `examples` order."""
     template = agent.load_prompt(prompt_name)
-    psha = sha256(template)
+    psha, cfg = sha256(template), agent.run_config(model)
     ckpt = out / f"{split}_{prompt_name}.rows.jsonl"
     done: dict = {}
     if ckpt.exists():
         for line in ckpt.read_text().splitlines():
             if line.strip():
                 r = json.loads(line)
-                if r.get("prompt_sha256") == psha and "error" not in r:
+                if r.get("prompt_sha256") == psha and r.get("run_config") == cfg and "error" not in r:
                     done[r["question_id"]] = r
     todo = [e for e in examples if e["question_id"] not in done]
     print(f"[{split}] {prompt_name}: {len(done)} checkpointed, {len(todo)} to run", flush=True)
@@ -254,12 +259,14 @@ def pick_winner(dev_summaries: dict) -> tuple[str, str | None]:
     return winner, best["prompt"]
 
 
-def freeze_winner(out: Path, winner: str, challenger: str | None, dev_summaries: dict, reasoning: list) -> dict:
+def freeze_winner(out: Path, winner: str, challenger: str | None, dev_summaries: dict, reasoning: list,
+                  run_config: dict) -> dict:
     doc = {
         "frozen_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "winner": winner,
         "challenger": challenger,
         "beat_baseline": winner != BASELINE,
+        "run_config": run_config,
         "dev_ex": {n: s["ex_overall"] for n, s in dev_summaries.items()},
         "dev_prompt_sha256": {n: s["prompt_sha256"] for n, s in dev_summaries.items()},
         "selection_reasoning": reasoning,
@@ -323,6 +330,11 @@ def run_experiment(examples: list[dict], args, be: Backend, manifest: dict) -> d
     if args.fresh:
         for p in [*out.glob("*.rows.jsonl"), out / "winner.json", out / "splits.json"]:
             p.unlink(missing_ok=True)
+    cfg, wpath = agent.run_config(args.model), out / "winner.json"
+    if wpath.exists():  # check before spending anything on dev
+        old = json.loads(wpath.read_text()).get("run_config", cfg)
+        if old != cfg:
+            sys.exit(f"ERROR: {wpath} was frozen with {old}, this run uses {cfg}; use --fresh or another --out")
     dev, held = _write_or_check_splits(out, examples, args.seed, args.dev, args.heldout)
 
     # --- dev phase: baseline, variant choice, variants, winner
@@ -332,14 +344,13 @@ def run_experiment(examples: list[dict], args, be: Backend, manifest: dict) -> d
         dev_runs[v] = run_and_write(dev, "dev", v, out, args, be)
     dev_summaries = {n: r["summary"] for n, r in dev_runs.items()}
     winner, challenger = pick_winner(dev_summaries)
-    wpath = out / "winner.json"
     if wpath.exists():  # resumed run: the frozen choice stands; refuse silent re-selection
         frozen = json.loads(wpath.read_text())
         if (frozen["winner"], frozen["challenger"]) != (winner, challenger):
             sys.exit(f"ERROR: dev now picks {winner}/{challenger} but {wpath} froze "
                      f"{frozen['winner']}/{frozen['challenger']}; use --fresh to restart the experiment")
     else:
-        frozen = freeze_winner(out, winner, challenger, dev_summaries, reasoning)
+        frozen = freeze_winner(out, winner, challenger, dev_summaries, reasoning, cfg)
     print(f"winner (dev EX, frozen {frozen['frozen_at']}): {winner}  challenger: {challenger}", flush=True)
 
     # --- held-out phase: only frozen names go in
@@ -596,6 +607,17 @@ def _selfcheck():
     n_calls = len(calls)
     rep2 = run_experiment(examples, args, be, manifest)
     assert len(calls) == n_calls and rep2["heldout"]["comparison"] == c
+
+    # another model: the frozen winner is refused before any call, and its rows are not reused
+    try:
+        run_experiment(examples, argparse.Namespace(**{**vars(args), "model": "other"}), be, manifest)
+        raise AssertionError("resumed a frozen experiment with another model")
+    except SystemExit as e:
+        assert "frozen with" in str(e.code)
+    assert len(calls) == n_calls
+    dev = [e for e in examples if e["question_id"] in splits["dev_question_ids"]]
+    rows = run_prompt(dev, "dev", BASELINE, out, "other", 2, be)
+    assert len(calls) - n_calls == len(dev) and {r["run_config"]["model"] for r in rows} == {"other"}
 
     # errored rows are retried on resume; >50% errors aborts instead of reporting EX
     flaky = {"n": 0}
