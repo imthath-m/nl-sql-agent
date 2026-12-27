@@ -1,6 +1,6 @@
 # nl-sql-agent
 
-NL→SQL analytics agent on the BIRD dev benchmark (Gemini). Phases 1–6 are built (baseline, executor loop, retriever + planner, eval suite, abstention gate, traces + review view). Phase 7+ (Spider 2.0-Lite) is not started. See [plan.md](plan.md) for the roadmap and [docs/WALKTHROUGH.md](docs/WALKTHROUGH.md) for a plain-language tour and a 5-minute demo script.
+NL→SQL analytics agent on the BIRD dev benchmark. Runs on Gemini (default) or OpenAI; the committed results are OpenAI. Phases 1–6 are built (baseline, executor loop, retriever + planner, eval suite, abstention gate, traces + review view). Phase 7+ (Spider 2.0-Lite) is not started. See [plan.md](plan.md) for the roadmap and [docs/WALKTHROUGH.md](docs/WALKTHROUGH.md) for a plain-language tour and a 5-minute demo script.
 
 ## Results
 
@@ -73,9 +73,9 @@ Every figure in this README must come from a committed run file. Sources: `resul
 
 ## Phase 1 — status: live-run on subset (OpenAI; see Results)
 
-Single-pass Gemini Flash generator scored with the official BIRD execution-accuracy (EX) metric.
+Single-pass LLM generator (`config.MODEL`) scored with the official BIRD execution-accuracy (EX) metric.
 
-No committed run file backs a baseline score. A figure of 66% EX on the 50-example smoke subset (`gemini-2.5-flash`) appears only in the phase-1 commit message (`709d6da`). It is a historical, unverified local figure: treat it as unconfirmed, not as a current result. The number that counts is the one `scripts/run_all.sh` writes to `results/summary.md`.
+The committed baseline scores are OpenAI (`results/run_all/baseline.json`). No committed run file backs a Gemini baseline. A figure of 66% EX on the 50-example smoke subset (`gemini-2.5-flash`) appears only in the phase-1 commit message (`709d6da`). It is a historical, unverified local figure: treat it as unconfirmed, not as a current result. The number that counts is the one `scripts/run_all.sh` writes to `results/summary.md`.
 
 ## Phase 2 — status: live-run on subset (OpenAI; see Results)
 
@@ -86,18 +86,18 @@ Executor loop + Result-Explainer wrapped around the phase-1 generator:
 - Once the SQL runs, the **Result-Explainer** (`explainer.explain`) restates the answer in one plain sentence.
 - `run_loop` re-scores the smoke subset and logs `ex_delta_vs_baseline` against the last baseline in `scores.log`.
 
-Run `python -m nlsql.run_loop` (needs the BIRD data + a `GEMINI_API_KEY`) to record the score delta. The committed paired delta is in `results/summary.md`.
+Run `python -m nlsql.run_loop` (needs the BIRD data + a Gemini or OpenAI key) to record the score delta. The committed paired delta is in `results/summary.md`.
 
 ## Phase 3 — status: live-run on subset (OpenAI; see Results); full dev set not run
 
-Schema-Retriever + Planner bolted onto the front of the phase-2 loop, run over the **full BIRD dev set** (1534 examples):
+Schema-Retriever + Planner bolted onto the front of the phase-2 loop. `run_phase3` covers the full BIRD dev set (1534 examples) by default; the committed scores are from the 150-example subset only:
 
-- **Schema-Retriever** (`retriever.retrieve_schema`) indexes each table as `name + columns`, embeds it with `text-embedding-004`, and cosine-matches the question+evidence to keep only the **top-k** tables (default 5). Table doc embeddings are cached per DB; schemas with `<= top_k` tables pass through untouched (no embedding call). The pruned DDL — not the full schema — is what the planner and generator see.
-- **Planner** (`planner.plan`) makes one Gemini call that decomposes the question into 2–6 ordered steps. Those steps are injected into the generator prompt (`agent.generate_sql(..., plan=...)`).
+- **Schema-Retriever** (`retriever.retrieve_schema`) indexes each table as `name + columns`, embeds it with `config.EMBED_MODEL` (`text-embedding-004` on Gemini, `text-embedding-3-small` on OpenAI), and cosine-matches the question+evidence to keep only the **top-k** tables (default 5). Table doc embeddings are cached per DB; schemas with `<= top_k` tables pass through untouched (no embedding call). The pruned DDL — not the full schema — is what the planner and generator see.
+- **Planner** (`planner.plan`) makes one model call that decomposes the question into 2–6 ordered steps. Those steps are injected into the generator prompt (`agent.generate_sql(..., plan=...)`).
 - `loop.solve(..., retrieve_top_k=5, use_planner=True)` runs the full pipeline: **retrieve → plan → generate → execute → repair → explain**. Both stages are opt-in — the defaults reproduce phase 2 exactly.
-- `run_phase3` scores the full dev set and logs `mode: phase3` with `ex_delta_vs_baseline` / `ex_delta_vs_loop`.
+- `run_phase3` scores the full dev set (`--limit` for fewer) and logs `mode: phase3` with `ex_delta_vs_baseline` / `ex_delta_vs_loop`.
 
-Run `python -m nlsql.run_phase3` (needs the BIRD data + a `GEMINI_API_KEY`) to record the first full BIRD score. `scripts/run_all.sh` runs phase 3 on a fixed-seed subset alongside baseline and loop; results are in `results/summary.md`.
+Run `python -m nlsql.run_phase3` (needs the BIRD data + a Gemini or OpenAI key) to record the first full BIRD score. `scripts/run_all.sh` runs phase 3 on a fixed-seed subset alongside baseline and loop; results are in `results/summary.md`.
 
 ## Phase 4 — status: built (eval suite; runs offline over run files)
 
@@ -149,14 +149,14 @@ Everything ships a `_selfcheck` and needs no API/data. Generate a page from any 
 | `bird.load_examples()` | → list of dev examples (`question`, `evidence`, `SQL`, `db_id`, `difficulty`). |
 | `bird.smoke_subset(examples, n=50)` | → deterministic (seed=0) n-example subset. |
 | `bird.schema_ddl(db_id)` | → `CREATE` statements for the DB (the schema handed to the agent). |
-| `agent.generate_sql(question, evidence, schema_ddl, plan=None)` | → one SQLite string. Single Gemini call, no execution. Optional phase-3 `plan` (list of steps) is injected into the prompt. |
+| `agent.generate_sql(question, evidence, schema_ddl, plan=None)` | → one SQLite string. Single model call, no execution. Optional phase-3 `plan` (list of steps) is injected into the prompt. |
 | `agent.repair_sql(question, evidence, schema_ddl, prev_sql, error)` | → corrected SQL, given the failed query and its DB error. |
 | `executor.execute(sql, db_path)` | → `ExecResult(ok, rows, error)`. Never raises; failure → `ok=False` with the error string. |
 | `explainer.explain(question, rows)` | → one plain-language sentence answering the question from the result rows. |
 | `retriever.retrieve(question, evidence, db_id, top_k=5)` | → the `top_k` table names most relevant to the question, by embedding cosine similarity. Returns all tables when the schema has `<= top_k`. |
 | `retriever.retrieve_scored(question, evidence, db_id, top_k=5)` | → `(name, cosine)` pairs for the kept tables (the gate's input). Pass-through schemas (`<= top_k`) score 1.0. |
 | `retriever.retrieve_schema(question, evidence, db_id, top_k=5)` | → `(kept table names, pruned CREATE-statement DDL)` for those tables. |
-| `planner.plan(question, evidence, schema_ddl)` | → 2–6 ordered plain-language steps for building the query. One Gemini call, no SQL. |
+| `planner.plan(question, evidence, schema_ddl)` | → 2–6 ordered plain-language steps for building the query. One model call, no SQL. |
 | `loop.solve(question, evidence, db_id, max_repairs=3, retrieve_top_k=None, use_planner=False, use_gate=False, abstain_threshold=None, trace=False)` | → `Solution` (final sql, exec result, attempts, per-attempt sqls/errors, explanation, retrieved `tables`, `plan`, `retrieval_scores`, and — when `use_gate` — `confidence`/`abstained`/`abstain_reason`/`gate_signals`; when `trace` — the phase-6 `trace`). Defaults = phase-2 loop; set `retrieve_top_k`/`use_planner`/`use_gate`/`trace` for phases 3/5/6. |
 | `bird.gate_split(examples, n=100, seed=5)` | → deterministic n-example held-out split, disjoint from `smoke_subset` — the gate's eval set. |
 | `score.ex_score(pred, gold, db_path)` | → 1 if result sets match, else 0. Mirrors official BIRD EX (error/timeout → 0). |
@@ -167,7 +167,7 @@ Everything ships a `_selfcheck` and needs no API/data. Generate a page from any 
 | `taxonomy.histogram(rows)` | → `{cause: count}` over rows, most common first. |
 | `cost.cost_usd(model, prompt_tokens, output_tokens)` | → USD from the per-model price table (`NLSQL_PRICES` overrides). |
 | `cost.run_cost(rows, model)` | → aggregate tokens/cost + latency mean/p50/p95 over run-file rows. |
-| `judge.judge(question, pred_sql, gold_sql, explanation=None, ...)` | → `{correct, score, reason}`. One frontier-model call (offline-only). |
+| `judge.judge(question, pred_sql, gold_sql, explanation=None, ...)` | → `{correct, score, reason}`. One frontier-model call (offline-only). Raises `UnparseableVerdict` when the reply has no usable verdict. |
 | `regression.compare_runs(old, new)` | → per-example EX diff: regressions (1→0), improvements (0→1), counts, delta. |
 | `run_eval.evaluate(run, do_judge=False, ...)` | → full eval report (taxonomy + schema-linking + cost, +judge if set) for a loaded run. |
 | `gate.confidence(row, max_repairs=3)` | → `{confidence, signals}` — the three schema-linking signals (retrieval/linking/execution) and their mean, from a run-file row. Rule-based, offline, no LLM. |
@@ -194,7 +194,7 @@ export GEMINI_API_KEY=...          # or the Vertex ADC vars (see Notes)
 scripts/run_all.sh [--n 150] [--seed 0] [--workers 4] [--model M] [--fresh]
 ```
 
-`run_all.sh` wraps `python -m nlsql.run_all`. It fetches the BIRD dev data if missing (`python -m nlsql.fetch_data`), runs baseline, loop and phase 3 on the same fixed-seed subset, runs `run_eval` on each, and writes `results/run_all/{baseline,loop,phase3}.json`, `results/run_all/eval_<mode>.json`, `results/summary.md` and `results/summary.json` (EX, paired deltas, cost, latency). It is resumable; `--fresh` starts over.
+`run_all.sh` wraps `python -m nlsql.run_all`. It fetches the BIRD dev data if missing (`python -m nlsql.fetch_data`), runs baseline, loop and phase 3 on the same fixed-seed subset, runs `run_eval` on each, and writes `results/run_all/{baseline,loop,phase3}.json`, `results/run_all/eval_<mode>.json`, `results/summary.md` and `results/summary.json` (EX, paired deltas, cost, latency). It is resumable: finished rows are reused only when provider, model and settings match. `--fresh` starts over. By default it overwrites the committed files in `results/`; pass `--out runs/<name>/run_all` for a trial run.
 
 Other experiments:
 
@@ -219,6 +219,7 @@ python -m nlsql.run_phase5              # phase 5: abstention gate on its held-o
 python -m nlsql.run_phase5 --threshold 0.6   # override the abstain threshold
 python -m nlsql.gate_eval runs/phase5_<ts>.json   # phase 5: false-refusal / caught-error + threshold sweep (offline)
 python -m nlsql.review runs/phase5_<ts>.json   # phase 6: static HTML review view, low-confidence-first (offline)
+python -m nlsql.agent                   # cache + credential self-check (no API/data needed)
 python -m nlsql.score                   # scorer self-check (no API/data needed)
 python -m nlsql.executor                # executor self-check (no API/data needed)
 python -m nlsql.retriever               # retriever self-check (no API/data needed)
@@ -245,11 +246,11 @@ Automatic. `scripts/run_all.sh` calls `python -m nlsql.fetch_data`, which downlo
 ## Notes
 
 - Provider: `NLSQL_PROVIDER=gemini` (default) or `openai` (defaults `gpt-5.6-luna`, judge `gpt-5.6-terra`, embeddings `text-embedding-3-small`; `NLSQL_REASONING_EFFORT` sets `reasoning_effort`, default `low`, sent for non-`gpt-4` models; `temperature=0` is sent only for `gpt-4*` models because the newer ones reject it).
-- Credentials: AI Studio (`GEMINI_API_KEY`) or Vertex ADC (`GOOGLE_GENAI_USE_VERTEXAI=true` + project). google-genai auto-detects.
+- Credentials: AI Studio (`GEMINI_API_KEY`) or Vertex ADC (`GOOGLE_GENAI_USE_VERTEXAI=true` + project). google-genai auto-detects. OpenAI needs `OPENAI_API_KEY`; without it nothing is sent. If a network proxy injects the key, opt in with `NLSQL_OPENAI_PROXY_KEY=1` (those requests are billed).
 - The generator gets question + BIRD `evidence` (external knowledge) + schema DDL — evidence grounding is the point of BIRD.
-- Embeddings and the LLM share one google-genai client; credentials are the same. Set `NLSQL_EMBED_MODEL` / `NLSQL_RETRIEVE_TOP_K` to override the retriever defaults.
+- Embeddings and the LLM share one provider client; credentials are the same. Set `NLSQL_EMBED_MODEL` / `NLSQL_RETRIEVE_TOP_K` to override the retriever defaults.
 - Caveat (unverified): the default embedding model `text-embedding-004` may be retired by Google. If retrieval calls fail with a model-not-found error, set `NLSQL_EMBED_MODEL` to a current embedding model.
-- Optional response cache: set `NLSQL_CACHE_DIR` to cache LLM responses on disk (useful for resumable or repeated runs). The generator prompt now lives in `src/nlsql/prompts/generator_v1.txt`, and thinking tokens are counted in cost.
+- Optional response cache: set `NLSQL_CACHE_DIR` to cache LLM responses on disk (useful for resumable or repeated runs). Entries are keyed by provider, model, reasoning effort and prompt; empty or unusable replies are not cached. The generator prompt now lives in `src/nlsql/prompts/generator_v1.txt`, and thinking tokens are counted in cost.
 - Phase-4 knobs: `NLSQL_JUDGE_MODEL` (default `gemini-2.5-pro`, frontier/offline) picks the judge; `NLSQL_PRICES` (JSON `{"model": {"input": usd, "output": usd}}` per 1M tokens) overrides the cost table.
 - Phase-5 knob: `NLSQL_ABSTAIN_THRESHOLD` (default `0.55`) sets the confidence below which the gate refuses. The gate is our addition — BIRD does not reward abstention — so it is scored on its own held-out split (`bird.gate_split`) with false-refusal / caught-error, not against EX.
 - ADK is still deferred. The phase-3 planner *decomposes* the question in a single up-front call — it does not choose tools or branch — so the whole pipeline (retrieve → plan → generate → execute → repair) stays a *fixed* plain-Python loop: cheaper and directly testable (each component ships a `_selfcheck`). ADK earns its place only once the agent actually selects steps at runtime.
