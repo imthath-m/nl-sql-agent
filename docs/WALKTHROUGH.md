@@ -1,6 +1,6 @@
 # Walkthrough
 
-A plain-language tour of nl-sql-agent. It is for a new teammate or an interviewer. No live results are quoted here. Figures live in `results/summary.md` and `results/tune/report.md` once those files are generated (see the README status table).
+A plain-language tour of nl-sql-agent. It is for a new teammate or an interviewer. No live results are quoted here. Figures live in `results/summary.md`, `results/tune/report.md` and `results/judge/report.md`.
 
 Commands assume the setup in the README: venv active, `export PYTHONPATH=src`, run from the repo root.
 
@@ -113,7 +113,7 @@ Outputs: `results/tune/report.md` and `results/tune/report.json`.
 
 ## 5. Limitations
 
-- Committed live results are from one OpenAI run on subsets (150 for the pipeline, 100/200 for tuning). No Gemini or full-dev run is committed. Every number must come from `results/`.
+- Committed live results are from two OpenAI runs (`gpt-5.6-luna`, and an archived `gpt-4.1-mini` run) on subsets (150 for the pipeline, 100/200 for tuning). No Gemini or full-dev run is committed. Every number must come from `results/`.
 - BIRD dev is public. The model may have seen it in training. Treat scores as checkpoints, not guarantees.
 - EX compares result sets. It can mark right answers wrong and wrong answers right.
 - The failure taxonomy is rule-based. It is a guide, not ground truth.
@@ -125,9 +125,11 @@ Outputs: `results/tune/report.md` and `results/tune/report.json`.
 
 ## 6. Five-minute demo script
 
-Pick one path. Path A needs a Gemini key. Path B needs nothing.
+Pick one path. Path A needs a Gemini or OpenAI key and spends money. Path B needs nothing.
 
-### Path A: with `GEMINI_API_KEY`
+### Path A: with a key
+
+Set `GEMINI_API_KEY`, or `NLSQL_PROVIDER=openai` and `OPENAI_API_KEY`. These commands write to `runs/demo/` (git-ignored), so the committed files in `results/` stay as they are.
 
 Run the long step before the call, or start it early in a second terminal. The default `--n 150` takes a while. For a live demo use a small `--n`.
 
@@ -135,11 +137,11 @@ Run the long step before the call, or start it early in a second terminal. The d
 |------|---------|-----|
 | 0:00-0:30 | `sed -n 1,12p README.md` | "This turns English questions into SQL on the BIRD benchmark. Most of the work is measuring when it is wrong." |
 | 0:30-1:00 | `scripts/selfcheck.sh` | "Every component has an offline test. No key or data needed. This is the safety net." |
-| 1:00-2:00 | `scripts/run_all.sh --n 20 --workers 4` | "One command. It fetches data, runs baseline, loop and the full pipeline on the same examples, then scores each. Same examples, so the comparison is fair." |
-| 2:00-2:45 | `cat results/summary.md` | "Accuracy, change versus baseline, cost and latency per mode. With a sample this small, differences are noisy. I would not read much into them." |
-| 2:45-3:30 | `python -m nlsql.review results/run_all/phase3.json` then open the HTML it prints | "Lowest confidence first. Open one row: steps, SQL, retrieved tables, answer. This is how an auditor follows an answer back." |
-| 3:30-4:15 | `python -m nlsql.tune --dev 20 --heldout 40` then `cat results/tune/report.md` | "Pick a prompt on dev only. The winner is written to `winner.json` before held-out runs. Then compare on held-out with McNemar. Sizes here are small, so the interval will be wide." |
-| 4:15-5:00 | `python -m nlsql.judge_check` then `cat results/judge/report.md` | "A second opinion from a stronger model. Where it disagrees with EX is where the metric is weakest. Here are example disagreements." |
+| 1:00-2:00 | `scripts/run_all.sh --n 20 --workers 4 --out runs/demo/run_all` | "One command. It fetches data, runs baseline, loop and the full pipeline on the same examples, then scores each. Same examples, so the comparison is fair." |
+| 2:00-2:45 | `cat runs/demo/summary.md` | "Accuracy, change versus baseline, cost and latency per mode. With a sample this small, differences are noisy. I would not read much into them." |
+| 2:45-3:30 | `python -m nlsql.review runs/demo/run_all/phase3.json` then open the HTML it prints | "Lowest confidence first. Open one row: steps, SQL, retrieved tables, answer. This is how an auditor follows an answer back." |
+| 3:30-4:15 | `python -m nlsql.tune --dev 20 --heldout 40 --out runs/demo/tune` then `cat runs/demo/tune/report.md` | "Pick a prompt on dev only. The winner is written to `winner.json` before held-out runs. Then compare on held-out with McNemar. Sizes here are small, so the interval will be wide." |
+| 4:15-5:00 | `python -m nlsql.judge_check --run runs/demo/tune/heldout_generator_v1.json --out runs/demo/judge` then `cat runs/demo/judge/report.md` | "A second opinion from a stronger model. Where it disagrees with EX is where the metric is weakest. Here are example disagreements." |
 
 Note on `review`: the page sorts by gate confidence. Only phase-5-style rows carry it. If rows in `phase3.json` have none, they sort in file order and the confidence panel is empty. To show the gate, run `python -m nlsql.run_phase5 --n 20` and pass the `runs/phase5_<ts>.json` it writes.
 
