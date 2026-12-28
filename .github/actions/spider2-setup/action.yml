@@ -1,0 +1,33 @@
+name: Spider2 setup
+description: Python packages plus the Spider 2.0-Lite SQLite data. No model calls, no secrets.
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v7
+      with:
+        python-version: "3.13"
+    - name: Install packages
+      shell: bash
+      run: pip install -q -r requirements.txt
+    - name: Look for a saved copy of the databases
+      id: saved
+      uses: actions/cache/restore@v6
+      with:
+        path: spider2_local_sqlite.zip
+        key: spider2-local-sqlite-1
+    - name: Get the questions and databases
+      shell: bash
+      env:
+        PYTHONPATH: src
+        SPIDER2_DIR: ${{ github.workspace }}/Spider2/spider2-lite
+      run: |
+        python -m nlsql.fetch_spider2 || {
+          echo "::error::Could not get the Spider2 data. No model was called and nothing was spent."
+          exit 1
+        }
+    - name: Save the databases for the next run
+      if: steps.saved.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: spider2_local_sqlite.zip
+        key: spider2-local-sqlite-1

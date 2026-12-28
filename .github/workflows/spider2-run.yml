@@ -1,0 +1,65 @@
+# Paid: every run calls OpenAI with the repo secret OPENAI_API_KEY.
+# Started by hand only. Do not add push, pull_request or schedule triggers here.
+name: Run SQL benchmark (paid)
+run-name: ${{ inputs.model }}, ${{ inputs.questions }} questions
+
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: Model (cheapest first)
+        type: choice
+        default: gpt-6-luna
+        options: [gpt-6-luna, gpt-5.6-luna, gpt-6.1-terra, gpt-6.2-sol]
+      questions:
+        description: How many questions
+        type: choice
+        default: "5"
+        options: ["5", "50", "all 135"]
+
+permissions:
+  contents: read
+
+concurrency: spider2-run # one paid run at a time
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      PYTHONPATH: src
+      SPIDER2_DIR: ${{ github.workspace }}/Spider2/spider2-lite
+      NLSQL_PROVIDER: openai
+      MODEL: ${{ inputs.model }}
+      QUESTIONS: ${{ inputs.questions }}
+    steps:
+      - name: Is the key saved?
+        env:
+          HAS_KEY: ${{ secrets.OPENAI_API_KEY != '' }}
+        run: |
+          if [ "$HAS_KEY" != true ]; then
+            echo "::error::Add the secret OPENAI_API_KEY first (Settings, Secrets and variables, Actions). Nothing was spent."
+            exit 1
+          fi
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/spider2-setup
+      - name: Does the key work? (free)
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: python -m nlsql.check_key "$MODEL"
+      - name: Ask the questions (paid)
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          case "$QUESTIONS" in all*) n=0 ;; *) n="$QUESTIONS" ;; esac
+          python -m nlsql.run_spider2 --platform sqlite --model "$MODEL" --n "$n"
+      - name: Show the score
+        run: python -m nlsql.spider2_report runs/spider2_*.json | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash # pipefail, so a run with no answers shows as failed
+      - name: Keep the run file
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: spider2-run
+          path: runs/
+          if-no-files-found: ignore

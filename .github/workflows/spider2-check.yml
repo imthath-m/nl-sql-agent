@@ -1,0 +1,34 @@
+# Free: proves the setup and the data download. Reads no secrets and calls no model.
+name: Check SQL benchmark setup (free)
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/**
+      - requirements.txt
+      - scripts/spider2_check.py
+      - src/nlsql/**
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      PYTHONPATH: src
+      SPIDER2_DIR: ${{ github.workspace }}/Spider2/spider2-lite
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/spider2-setup
+      - name: Offline checks
+        run: scripts/selfcheck.sh
+      - name: Score the released answers on the real databases
+        shell: bash
+        run: |
+          python scripts/spider2_check.py --sqlite > check.txt && ok=0 || ok=$?
+          cat check.txt
+          { echo '```'; cat check.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit $ok
