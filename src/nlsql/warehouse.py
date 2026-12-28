@@ -22,6 +22,11 @@ import os
 from . import executor, spider2
 
 
+# The official Spider2 evaluator sets no time limit on SQLite. Some released gold queries need about
+# 30s on a GitHub runner, so BIRD's 30s limit would fail right answers.
+SQLITE_TIMEOUT_S = 120.0
+
+
 class WarehouseUnavailable(RuntimeError):
     """A BigQuery/Snowflake example was run without its client library or credentials."""
 
@@ -80,7 +85,7 @@ def execute(sql: str, example: dict) -> executor.ExecResult:
     their optional client + credentials, else raise WarehouseUnavailable."""
     platform = example.get("platform") or spider2.platform_of(example["instance_id"])
     if platform == "sqlite":
-        return executor.execute(sql, str(spider2.sqlite_path(example["db"])))
+        return executor.execute(sql, str(spider2.sqlite_path(example["db"])), SQLITE_TIMEOUT_S)
     if platform == "bigquery":
         return _run_bigquery(sql)
     if platform == "snowflake":
