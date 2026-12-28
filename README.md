@@ -1,6 +1,6 @@
 # nl-sql-agent
 
-NL→SQL analytics agent on the BIRD dev benchmark. Runs on Gemini (default) or OpenAI; the committed results are OpenAI. Phases 1–6 are built (baseline, executor loop, retriever + planner, eval suite, abstention gate, traces + review view). Phase 7+ (Spider 2.0-Lite) is not started. See [plan.md](plan.md) for the roadmap and [docs/WALKTHROUGH.md](docs/WALKTHROUGH.md) for a plain-language tour and a 5-minute demo script.
+NL→SQL analytics agent on the BIRD dev benchmark. Runs on Gemini (default) or OpenAI; the committed results are OpenAI. Phases 1–6 are built (baseline, executor loop, retriever + planner, eval suite, abstention gate, traces + review view). Phase 7 (Spider 2.0-Lite) is built but has no benchmark score yet. See [plan.md](plan.md) for the roadmap and [docs/WALKTHROUGH.md](docs/WALKTHROUGH.md) for a plain-language tour and a 5-minute demo script.
 
 ## Results
 
@@ -267,6 +267,8 @@ python -m nlsql.spider2_score           # phase 7: result-CSV scorer self-check 
 python -m nlsql.spider2 _selfcheck      # phase 7: Spider2 loader self-check on synthetic fixtures (no API/data needed)
 python -m nlsql.warehouse               # phase 7: warehouse-adapter self-check (no API/data needed)
 python -m nlsql.run_spider2 _selfcheck  # phase 7: end-to-end pipeline self-check on fixtures (no API/data needed)
+python -m nlsql.spider2_report runs/spider2_<ts>.json   # phase 7: a run file as short Markdown
+python -m nlsql.check_key gpt-6-luna    # phase 7: is the OpenAI key valid for this model (not billed)
 ```
 
 Outputs land in `runs/baseline_<ts>.json` / `runs/loop_<ts>.json` / `runs/phase3_<ts>.json` / `runs/phase5_<ts>.json` / `runs/spider2_<ts>.json` (per-example gold/pred/EX + latency/tokens + summary; phase 5 also records per-example gate `confidence` + `abstain`) and append to `runs/scores.log` (tagged `mode: baseline` / `mode: loop` / `mode: phase3` / `mode: phase5` / `mode: spider2`). `run_eval` writes `runs/eval_<ts>.json`; `gate_eval` writes `runs/gate_eval_<ts>.json`. Phase-5/7 run rows also embed a per-example step `trace`; `review` renders any run file into `runs/review_<ts>.html`.
@@ -275,19 +277,23 @@ Outputs land in `runs/baseline_<ts>.json` / `runs/loop_<ts>.json` / `runs/phase3
 
 Automatic. `scripts/run_all.sh` calls `python -m nlsql.fetch_data`, which downloads the BIRD dev set if it is missing. To fetch it by hand, run `python -m nlsql.fetch_data` yourself. Data stays out of this repo (about 700MB); by default it lives in the parent directory (`../bird-data/dev_20240627/`), or set `BIRD_DIR`.
 
-Spider 2.0-Lite (phase 7) is fetched by hand:
+Spider 2.0-Lite (phase 7), SQLite questions only:
 
 ```bash
-# from the parent dir — Spider 2.0-Lite (phase 7):
-git clone --depth 1 https://github.com/xlang-ai/Spider2.git Spider2
-# examples + gold + schema resources ship in the repo; SPIDER2_DIR defaults to
-# ../Spider2/spider2-lite. The SQLite databases do not: download "local database" from
-# Spider2/spider2-lite/README.md and unzip the .sqlite files into
-# Spider2/spider2-lite/resource/databases/spider2-localdb/.
-# Live BigQuery/Snowflake execution is optional (see Notes) —
-# `run_spider2 --platform sqlite` scores the local slice with no warehouse credentials.
-PYTHONPATH=src python scripts/spider2_check.py   # offline: files found + scorer vs the official one (needs pandas)
+python -m nlsql.fetch_spider2                    # about 750MB: questions + gold at a fixed commit, SQLite DBs from Google Drive
+python scripts/spider2_check.py --sqlite         # offline: every database found, released gold SQL scores as right
 ```
+
+It writes to `../Spider2/spider2-lite` (or `SPIDER2_DIR`) and stops if any SQLite question lacks its database. For BigQuery/Snowflake schemas too, clone the whole repo there instead (`git clone --depth 1 https://github.com/xlang-ai/Spider2.git Spider2`), then run the command above for the databases. `scripts/spider2_check.py` without `--sqlite` compares the scorer with the official one (needs the full clone and pandas). Live BigQuery/Snowflake execution is optional (see Notes).
+
+## Run Spider 2.0-Lite from GitHub
+
+Two workflows under **Actions**:
+
+- **Run SQL benchmark (paid)**: started by hand only. Needs the repo secret `OPENAI_API_KEY`. Pick a model and 5, 50 or all 135 SQLite questions. It stops before any model call if the key is missing or rejected, or if the data is incomplete. The run page shows the score, tokens, estimated cost and the questions it got wrong; the run file is kept as an artifact.
+- **Check SQL benchmark setup (free)**: runs the same setup, the offline checks and the released gold SQL on the real databases. No key, no model calls. Also runs on pull requests that touch this code.
+
+The repo is public, so run pages are public too. GitHub hides the key in logs.
 
 ## Notes
 

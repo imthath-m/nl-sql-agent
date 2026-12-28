@@ -5,3 +5,5 @@ runs/
 .venv/
 results/**/*.rows.jsonl
 .cache/
+Spider2/
+spider2_local_sqlite.zip

@@ -11,7 +11,7 @@ run() { # module [arg]
   else echo "FAIL  $1"; "$PY" -m "nlsql.$1" ${2:+"$2"} 2>&1 | tail -5; fail=1; fi
 }
 for m in agent score executor retriever planner schema_link taxonomy cost judge gate trace wide_schema spider2_score warehouse; do run "$m"; done
-for m in regression run_eval gate_eval run_phase5 review run_all spider2 run_spider2; do run "$m" _selfcheck; done
+for m in regression run_eval gate_eval run_phase5 review run_all spider2 run_spider2 fetch_spider2 spider2_report check_key; do run "$m" _selfcheck; done
 for m in tune judge_check; do
   if [ -f "src/nlsql/$m.py" ]; then run "$m" _selfcheck; else echo "skip  $m (not present)"; fi
 done

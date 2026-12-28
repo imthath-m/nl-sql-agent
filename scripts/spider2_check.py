@@ -2,11 +2,14 @@
 """Offline check of the phase-7 loader and scorer against a real Spider2 clone (no model calls).
 
     PYTHONPATH=src python scripts/spider2_check.py        # SPIDER2_DIR as for run_spider2
+    PYTHONPATH=src python scripts/spider2_check.py --sqlite   # only the SQLite questions, plus 3
 
 1. Layout: how many questions find their gold tables, schema, documents and SQLite file.
 2. Scorer: spider2_score vs the official evaluate.py on every gold table, as is and altered
    (rows shuffled, case changed, numbers nudged, ...). Needs pandas; skipped without it.
    Only the comparison functions are lifted out of evaluate.py, the script itself is not run.
+3. --sqlite: run the released gold SQL on the real databases and score it, and size the prompts.
+   Fails when a question has no database, or when no gold SQL scores as right.
 Exits non-zero when a question has no gold table or an unexpected score difference shows up.
 """
 import ast
@@ -20,7 +23,7 @@ from concurrent.futures import ProcessPoolExecutor
 from functools import lru_cache
 from pathlib import Path
 
-from nlsql import config, spider2, spider2_score
+from nlsql import config, spider2, spider2_score, warehouse
 
 MAX_ROWS = 300  # gold tables longer than this are cut, for both scorers, to keep the check short
 # Malformed file (stray carriage returns) that pandas and the csv module split differently. The same
@@ -154,8 +157,40 @@ def scorer(examples: list) -> bool:
     return not diff
 
 
+def sqlite_run(examples: list) -> bool:
+    chars, right, notes = [], 0, []
+    released = 0
+    for ex in examples:
+        try:
+            chars.append(len(spider2.schema_ddl(ex["db"], "sqlite", ex["question"])
+                             + spider2.external_knowledge(ex)))
+        except FileNotFoundError as e:
+            notes.append(f"{ex['instance_id']}: {e}")
+            continue
+        if not (sql := spider2.gold_sql(ex["instance_id"])):
+            continue
+        released += 1
+        res = warehouse.execute(sql, ex)
+        ok = res.ok and spider2_score.score(res.rows, *spider2.gold_results(ex["instance_id"]))
+        right += bool(ok)
+        if not ok:
+            notes.append(f"{ex['instance_id']}: " + (res.error or "runs, but does not match its gold table"))
+    print(f"databases: {len(chars)}/{len(examples)} questions")
+    print(f"gold SQL: {right}/{released} released queries run and score as right")
+    if chars:
+        print(f"prompt size: schema + document, mean {sum(chars) // len(chars):,} characters, "
+              f"max {max(chars):,}")
+    for n in notes:
+        print(f"  {n}")
+    return len(chars) == len(examples) and right > 0
+
+
 if __name__ == "__main__":
     exs = spider2.load_examples()
+    if sqlite := "--sqlite" in sys.argv[1:]:
+        exs = [e for e in exs if e["platform"] == "sqlite"]
     ok = layout(exs)
+    if sqlite:
+        ok = sqlite_run(exs) and ok
     ok = scorer(exs) and ok
     sys.exit(0 if ok else 1)
