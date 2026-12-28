@@ -8,8 +8,10 @@
 2. Scorer: spider2_score vs the official evaluate.py on every gold table, as is and altered
    (rows shuffled, case changed, numbers nudged, ...). Needs pandas; skipped without it.
    Only the comparison functions are lifted out of evaluate.py, the script itself is not run.
-3. --sqlite: run the released gold SQL on the real databases and score it, and size the prompts.
-   Fails when a question has no database, or when no gold SQL scores as right.
+3. --sqlite (instead of 2): run the released gold SQL on the real databases, score the results with
+   both scorers (ours only without pandas), and size the prompts. Some released gold SQL is out of
+   step with its gold table, so it need not all pass. Fails when a question has no database, when
+   the scorers disagree, or when nothing passes.
 Exits non-zero when a question has no gold table or an unexpected score difference shows up.
 """
 import ast
@@ -158,31 +160,50 @@ def scorer(examples: list) -> bool:
 
 
 def sqlite_run(examples: list) -> bool:
-    chars, right, notes = [], 0, []
-    released = 0
+    global MAX_ROWS
+    MAX_ROWS = None  # real results are compared whole
+    try:
+        theirs = official()
+        import pandas as pd
+    except ImportError:
+        theirs = None
+        print("official scorer: skipped, needs pandas")
+    chars, seen, notes, differ = [], Counter(), [], 0
     for ex in examples:
+        iid = ex["instance_id"]
         try:
             chars.append(len(spider2.schema_ddl(ex["db"], "sqlite", ex["question"])
                              + spider2.external_knowledge(ex)))
         except FileNotFoundError as e:
-            notes.append(f"{ex['instance_id']}: {e}")
+            notes.append(f"{iid}: {e}")
             continue
-        if not (sql := spider2.gold_sql(ex["instance_id"])):
+        if not (sql := spider2.gold_sql(iid)):
             continue
-        released += 1
         res = warehouse.execute(sql, ex)
-        ok = res.ok and spider2_score.score(res.rows, *spider2.gold_results(ex["instance_id"]))
-        right += bool(ok)
-        if not ok:
-            notes.append(f"{ex['instance_id']}: " + (res.error or "runs, but does not match its gold table"))
+        ours = spider2_score.score(res.rows, *spider2.gold_results(iid)) if res.ok else 0
+        seen["released"] += 1
+        seen["right"] += ours
+        if not res.ok:
+            notes.append(f"{iid}: {res.error}")
+            continue
+        if theirs:
+            other = theirs(iid, pd.DataFrame(res.rows).to_csv(index=False))
+            if other != ours:
+                differ += 1
+                notes.append(f"{iid}: DIFFERS ours={ours} official={other}")
+                continue
+        if not ours:
+            notes.append(f"{iid}: runs, but does not match its gold table")
     print(f"databases: {len(chars)}/{len(examples)} questions")
-    print(f"gold SQL: {right}/{released} released queries run and score as right")
+    print(f"gold SQL: {seen['right']}/{seen['released']} released queries score as right")
+    if theirs:
+        print(f"official scorer: disagrees on {differ}")
     if chars:
         print(f"prompt size: schema + document, mean {sum(chars) // len(chars):,} characters, "
               f"max {max(chars):,}")
     for n in notes:
         print(f"  {n}")
-    return len(chars) == len(examples) and right > 0
+    return len(chars) == len(examples) and seen["right"] > 0 and not differ
 
 
 if __name__ == "__main__":
@@ -190,7 +211,5 @@ if __name__ == "__main__":
     if sqlite := "--sqlite" in sys.argv[1:]:
         exs = [e for e in exs if e["platform"] == "sqlite"]
     ok = layout(exs)
-    if sqlite:
-        ok = sqlite_run(exs) and ok
-    ok = scorer(exs) and ok
+    ok = (sqlite_run if sqlite else scorer)(exs) and ok
     sys.exit(0 if ok else 1)

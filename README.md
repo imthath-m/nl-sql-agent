@@ -281,7 +281,7 @@ Spider 2.0-Lite (phase 7), SQLite questions only:
 
 ```bash
 python -m nlsql.fetch_spider2                    # about 750MB: questions + gold at a fixed commit, SQLite DBs from Google Drive
-python scripts/spider2_check.py --sqlite         # offline: every database found, released gold SQL scores as right
+python scripts/spider2_check.py --sqlite         # offline: every database found, released gold SQL scored on them (with pandas: also by the official scorer)
 ```
 
 It writes to `../Spider2/spider2-lite` (or `SPIDER2_DIR`) and stops if any SQLite question lacks its database. For BigQuery/Snowflake schemas too, clone the whole repo there instead (`git clone --depth 1 https://github.com/xlang-ai/Spider2.git Spider2`), then run the command above for the databases. `scripts/spider2_check.py` without `--sqlite` compares the scorer with the official one (needs the full clone and pandas). Live BigQuery/Snowflake execution is optional (see Notes).

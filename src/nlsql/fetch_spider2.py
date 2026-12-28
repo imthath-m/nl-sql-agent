@@ -22,13 +22,13 @@ from . import config, spider2
 
 REPO = "https://github.com/xlang-ai/Spider2.git"
 COMMIT = "cafb867313aab4e674652054198f383cf4018943"
-PATHS = ["/spider2-lite/spider2-lite.jsonl", "/spider2-lite/evaluation_suite/gold/",
-         "/spider2-lite/resource/documents/"]
+PATHS = ["/spider2-lite/spider2-lite.jsonl", "/spider2-lite/evaluation_suite/evaluate.py",
+         "/spider2-lite/evaluation_suite/gold/", "/spider2-lite/resource/documents/"]
 
 DRIVE_URL = "https://drive.usercontent.google.com/download"
 DRIVE_ID = "1coEVsCZq-Xvj9p2TnhBFoFTsY-UoYGmG"  # local_sqlite.zip, linked in spider2-lite/README.md
 ZIP_BYTES = 456_643_204
-ZIP_SHA256 = ""
+ZIP_SHA256 = "d56acf7c9d89be4bdf1f4f1281f4a03d91735f1858f6d6d0cfe0f9d562e3a94f"
 
 
 def _clone() -> None:
@@ -92,7 +92,7 @@ def _check_zip(path: Path) -> None:
     with open(path, "rb") as f:
         digest = hashlib.file_digest(f, "sha256").hexdigest()
     print(f"zip ok: {size} bytes, sha256 {digest}")
-    if ZIP_SHA256 and digest != ZIP_SHA256:
+    if digest != ZIP_SHA256:
         raise RuntimeError(f"wrong checksum: {digest}, expected {ZIP_SHA256}")
 
 

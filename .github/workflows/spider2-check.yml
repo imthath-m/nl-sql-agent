@@ -28,6 +28,7 @@ jobs:
       - name: Score the released answers on the real databases
         shell: bash
         run: |
+          pip install -q pandas # for the official scorer
           python scripts/spider2_check.py --sqlite > check.txt && ok=0 || ok=$?
           cat check.txt
           { echo '```'; cat check.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
